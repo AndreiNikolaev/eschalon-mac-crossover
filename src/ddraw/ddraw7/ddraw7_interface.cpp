@@ -1,5 +1,7 @@
 #include "ddraw7_interface.h"
 
+#include <algorithm>
+
 #include "../d3d_common_device.h"
 
 #include "ddraw7_surface.h"
@@ -341,15 +343,16 @@ namespace dxvk {
 
     hr = DDENUMRET_OK;
 
-    bool has800x600x32 = false;
+    auto hasMode = [&](uint32_t width, uint32_t height) {
+      return std::any_of(displayModes.begin(), displayModes.end(), [&](const DDSURFACEDESC2& desc) {
+        return desc.dwWidth == width && desc.dwHeight == height
+          && desc.ddpfPixelFormat.dwRGBBitCount == 32 && desc.dwRefreshRate == 60;
+      });
+    };
 
     auto displayModeIt = displayModes.begin();
     while (displayModeIt != displayModes.end() && hr == DDENUMRET_OK) {
       DDSURFACEDESC2 dmDesc = *displayModeIt;
-
-      if (dmDesc.dwWidth == 800 && dmDesc.dwHeight == 600
-       && dmDesc.ddpfPixelFormat.dwRGBBitCount == 32 && dmDesc.dwRefreshRate == 60)
-        has800x600x32 = true;
 
       if (unlikely(d3dOptions->mask8BitModes && dmDesc.ddpfPixelFormat.dwRGBBitCount == 8)) {
         static bool s_maskModeWarningShown;
@@ -363,13 +366,15 @@ namespace dxvk {
       ++displayModeIt;
     }
 
-    if (d3dOptions->emulateFullscreen && lpDDSurfaceDesc == nullptr
-     && !has800x600x32 && hr == DDENUMRET_OK) {
+    auto addMode = [&](uint32_t width, uint32_t height) {
+      if (hasMode(width, height) || hr != DDENUMRET_OK)
+        return;
+
       DDSURFACEDESC2 dmDesc = { };
       dmDesc.dwSize = sizeof(dmDesc);
       dmDesc.dwFlags = DDSD_WIDTH | DDSD_HEIGHT | DDSD_REFRESHRATE | DDSD_PIXELFORMAT;
-      dmDesc.dwWidth = 800;
-      dmDesc.dwHeight = 600;
+      dmDesc.dwWidth = width;
+      dmDesc.dwHeight = height;
       dmDesc.dwRefreshRate = 60;
       dmDesc.ddpfPixelFormat.dwSize = sizeof(dmDesc.ddpfPixelFormat);
       dmDesc.ddpfPixelFormat.dwFlags = DDPF_RGB;
@@ -378,8 +383,24 @@ namespace dxvk {
       dmDesc.ddpfPixelFormat.dwGBitMask = 0x0000ff00;
       dmDesc.ddpfPixelFormat.dwBBitMask = 0x000000ff;
 
-      Logger::warn("DDraw7Interface::EnumDisplayModes: Adding borderless 800x600x32@60 mode");
-      hr = lpEnumModesCallback(&dmDesc, lpContext);
+      Logger::warn(str::format("DDraw7Interface::EnumDisplayModes: Adding borderless ",
+        width, "x", height, "x32@60 mode"));
+      displayModes.push_back(dmDesc);
+      hr = lpEnumModesCallback(&displayModes.back(), lpContext);
+    };
+
+    if (d3dOptions->emulateFullscreen) {
+      if (lpDDSurfaceDesc != nullptr) {
+        const DWORD requiredFlags = DDSD_WIDTH | DDSD_HEIGHT;
+        if ((lpDDSurfaceDesc->dwFlags & requiredFlags) == requiredFlags
+         && lpDDSurfaceDesc->dwWidth != 0 && lpDDSurfaceDesc->dwHeight != 0)
+          addMode(lpDDSurfaceDesc->dwWidth, lpDDSurfaceDesc->dwHeight);
+      } else {
+        // Discovery hints for games that only request modes returned by enumeration.
+        // SetDisplayMode itself accepts arbitrary dimensions in borderless fallback mode.
+        addMode(800, 600);
+        addMode(1024, 768);
+      }
     }
 
     return DD_OK;

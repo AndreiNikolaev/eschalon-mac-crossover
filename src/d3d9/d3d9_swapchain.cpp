@@ -147,7 +147,19 @@ namespace dxvk {
 
           wsi::getDesktopCoordinates(wsi::getDefaultMonitor(), &rect);
           windowData.swapchain->GetPresentParameters(&params);
-          SetWindowPos(window, nullptr, rect.left, rect.top, params.BackBufferWidth, params.BackBufferHeight,
+
+          UINT width = params.BackBufferWidth;
+          UINT height = params.BackBufferHeight;
+
+          // A borderless fullscreen window must retain the desktop bounds on
+          // activation rather than being resized to the game's back buffer.
+          if (windowData.swapchain->IsFullscreenEmulationEnabled()
+           && (GetWindowLongW(window, GWL_EXSTYLE) & WS_EX_TOPMOST)) {
+            width = rect.right - rect.left;
+            height = rect.bottom - rect.top;
+          }
+
+          SetWindowPos(window, nullptr, rect.left, rect.top, width, height,
                        SWP_NOACTIVATE | SWP_NOZORDER);
           SetActivateProcessed(window, true);
         }
@@ -282,6 +294,10 @@ namespace dxvk {
     HWND window = m_presentParams.hDeviceWindow;
     if (hDestWindowOverride != nullptr)
       window    = hDestWindowOverride;
+
+    if (options->emulateFullscreen
+     && (wsi::isMinimized(window) || wsi::isOccluded(window)))
+      return D3D_OK;
 
     bool recreate = false;
     recreate   |= m_presenter == nullptr;
@@ -890,6 +906,13 @@ namespace dxvk {
         {  int32_t(m_dstRect.left),                    int32_t(m_dstRect.top)                    },
         { uint32_t(m_dstRect.right - m_dstRect.left), uint32_t(m_dstRect.bottom - m_dstRect.top) } };
 
+      // The surface can keep a different current extent after activation or
+      // display-mode changes. Default presentation must cover that actual image.
+      if (m_dstRectFromWindow) {
+        dstRect.offset = { 0, 0 };
+        dstRect.extent = info.imageExtent;
+      }
+
       m_blitter->presentImage(m_context.ptr(),
         m_imageViews.at(imageIndex), dstRect,
         swapImageView, srcRect);
@@ -1353,6 +1376,7 @@ namespace dxvk {
       m_srcRect = *pSourceRect;
 
     RECT dstRect;
+    m_dstRectFromWindow = pDestRect == nullptr;
     if (pDestRect == nullptr) {
       // TODO: Should we hook WM_SIZE message for this?
       UINT width, height;
@@ -1388,6 +1412,11 @@ namespace dxvk {
     return m_dialog
       ? VK_FULL_SCREEN_EXCLUSIVE_DISALLOWED_EXT
       : VK_FULL_SCREEN_EXCLUSIVE_DEFAULT_EXT;
+  }
+
+
+  bool D3D9SwapChainEx::IsFullscreenEmulationEnabled() const {
+    return m_parent->GetOptions()->emulateFullscreen;
   }
 
 

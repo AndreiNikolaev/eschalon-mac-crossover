@@ -86,6 +86,8 @@ namespace dxvk {
 
     void UpdateTargetFrameRate(UINT SyncInterval);
 
+    bool IsFullscreenEmulationEnabled() const;
+
   private:
 
     enum BindingIds : uint32_t {
@@ -108,6 +110,7 @@ namespace dxvk {
 
     RECT                      m_srcRect;
     RECT                      m_dstRect;
+    bool                      m_dstRectFromWindow = true;
 
     DxvkSubmitStatus          m_presentStatus;
 
