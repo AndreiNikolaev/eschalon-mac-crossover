@@ -6,7 +6,7 @@ The source is based on [pythonlover02/DXVK-Sarek](https://github.com/pythonlover
 
 ## Download and install
 
-The [latest release](https://github.com/AndreiNikolaev/eschalon-mac-crossover/releases/latest) contains prebuilt 32-bit DLLs, `dxvk.conf` and the license. See the [installation guide](packaging/README.md) for file placement, Wine DLL overrides and bottle configuration. Book III requires the same `native,builtin` per-application overrides as Books I and II.
+The [latest release](https://github.com/AndreiNikolaev/eschalon-mac-crossover/releases/latest) contains prebuilt 32-bit DLLs, `dxvk.conf`, the license and a graphical `Install Eschalon.command` installer. Double-click the installer to select the bottle and games, create backups and register the DLLs. See the [installation guide](packaging/README.md) for the optional manual procedure and bottle configuration. Book III requires the same `native,builtin` per-application overrides as Books I and II.
 
 ## Changes for Books I–III
 

@@ -11,6 +11,22 @@ The package is based on DXVK-Sarek `v1.14.1`. It includes fullscreen fallback, r
 - `dxvk.conf`
 - `README.md`
 - `LICENSE`
+- `Install Eschalon.command`
+- `Uninstall Eschalon.command`
+- `installer-common.sh`
+
+## Recommended: graphical installer
+
+1. Close all Eschalon games.
+2. Extract the ZIP archive.
+3. Double-click `Install Eschalon.command`. If macOS blocks it, right-click the file and choose **Open**.
+4. Select the CrossOver bottle and either one book or **All three books**.
+
+The installer creates timestamped backups, copies the DLLs and `dxvk.conf`, registers the required `native,builtin` overrides and adds only missing environment values. Existing values are preserved. It does **not** change `EmulateModeset`.
+
+To restore the original files, run `Uninstall Eschalon.command`, select the bottle, backup and games. DLL overrides and environment variables are intentionally left in place, so unrelated later bottle changes are not overwritten.
+
+The manual steps below are an alternative for users who prefer not to run the installer.
 
 ## 1. Close the games
 
