@@ -1,10 +1,14 @@
 # DXVK-Sarek for Eschalon on macOS
 
-DXVK-Sarek/D7VK changes for running **Eschalon: Book I and Book II** through CrossOver on Apple Silicon.
+DXVK-Sarek/D7VK changes for running **Eschalon: Books I, II and III** through CrossOver on Apple Silicon.
 
 The source is based on [pythonlover02/DXVK-Sarek](https://github.com/pythonlover02/DXVK-Sarek), revision [`0c0e8f6f`](https://github.com/pythonlover02/DXVK-Sarek/commit/0c0e8f6f62c7cb37dbf5d38413517efa00c08fef) (`v1.14.1`). The upstream history is preserved in this repository.
 
-## Changes for Books I and II
+## Download and install
+
+The [latest release](https://github.com/AndreiNikolaev/eschalon-mac-crossover/releases/latest) contains prebuilt 32-bit DLLs, `dxvk.conf` and the license. See the [installation guide](packaging/README.md) for file placement, Wine DLL overrides and bottle configuration. Book III requires the same `native,builtin` per-application overrides as Books I and II.
+
+## Changes for Books I–III
 
 - DDraw/D3D9 fullscreen fallback for CrossOver, including borderless presentation and handling unsupported display-mode switches.
 - Resolution-independent mode handling: common 800×600 and 1024×768 discovery hints, plus the exact dimensions requested by filtered enumeration and `SetDisplayMode`.
