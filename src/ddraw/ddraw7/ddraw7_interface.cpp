@@ -341,9 +341,15 @@ namespace dxvk {
 
     hr = DDENUMRET_OK;
 
+    bool has800x600x32 = false;
+
     auto displayModeIt = displayModes.begin();
     while (displayModeIt != displayModes.end() && hr == DDENUMRET_OK) {
       DDSURFACEDESC2 dmDesc = *displayModeIt;
+
+      if (dmDesc.dwWidth == 800 && dmDesc.dwHeight == 600
+       && dmDesc.ddpfPixelFormat.dwRGBBitCount == 32 && dmDesc.dwRefreshRate == 60)
+        has800x600x32 = true;
 
       if (unlikely(d3dOptions->mask8BitModes && dmDesc.ddpfPixelFormat.dwRGBBitCount == 8)) {
         static bool s_maskModeWarningShown;
@@ -355,6 +361,25 @@ namespace dxvk {
       }
 
       ++displayModeIt;
+    }
+
+    if (d3dOptions->emulateFullscreen && lpDDSurfaceDesc == nullptr
+     && !has800x600x32 && hr == DDENUMRET_OK) {
+      DDSURFACEDESC2 dmDesc = { };
+      dmDesc.dwSize = sizeof(dmDesc);
+      dmDesc.dwFlags = DDSD_WIDTH | DDSD_HEIGHT | DDSD_REFRESHRATE | DDSD_PIXELFORMAT;
+      dmDesc.dwWidth = 800;
+      dmDesc.dwHeight = 600;
+      dmDesc.dwRefreshRate = 60;
+      dmDesc.ddpfPixelFormat.dwSize = sizeof(dmDesc.ddpfPixelFormat);
+      dmDesc.ddpfPixelFormat.dwFlags = DDPF_RGB;
+      dmDesc.ddpfPixelFormat.dwRGBBitCount = 32;
+      dmDesc.ddpfPixelFormat.dwRBitMask = 0x00ff0000;
+      dmDesc.ddpfPixelFormat.dwGBitMask = 0x0000ff00;
+      dmDesc.ddpfPixelFormat.dwBBitMask = 0x000000ff;
+
+      Logger::warn("DDraw7Interface::EnumDisplayModes: Adding borderless 800x600x32@60 mode");
+      hr = lpEnumModesCallback(&dmDesc, lpContext);
     }
 
     return DD_OK;
@@ -576,7 +601,18 @@ namespace dxvk {
   }
 
   HRESULT STDMETHODCALLTYPE DDraw7Interface::RestoreDisplayMode() {
-    return m_proxy->RestoreDisplayMode();
+    if (!m_commonIntf->GetModeChangeUnsupported())
+      return m_proxy->RestoreDisplayMode();
+
+    HWND hWnd = m_commonIntf->GetHWND();
+    if (hWnd != nullptr) {
+      wsi::DxvkWindowState* windowState = m_commonIntf->GetWindowState();
+      wsi::leaveFullscreenMode(hWnd, windowState);
+      wsi::restoreWindowState(hWnd, windowState, true);
+    }
+
+    m_commonIntf->SetModeChangeUnsupported(false);
+    return DD_OK;
   }
 
   HRESULT STDMETHODCALLTYPE DDraw7Interface::SetCooperativeLevel(HWND hWnd, DWORD dwFlags) {
@@ -601,13 +637,21 @@ namespace dxvk {
   HRESULT STDMETHODCALLTYPE DDraw7Interface::SetDisplayMode(DWORD dwWidth, DWORD dwHeight, DWORD dwBPP, DWORD dwRefreshRate, DWORD dwFlags) {
     Logger::debug(str::format("DDraw7Interface::SetDisplayMode: ", dwWidth, "x", dwHeight, ":", dwBPP, "@", dwRefreshRate));
 
+    m_commonIntf->SetModeChangeUnsupported(false);
+
     HRESULT hr = m_proxy->SetDisplayMode(dwWidth, dwHeight, dwBPP, dwRefreshRate, dwFlags);
+    if (hr == E_NOTIMPL && m_commonIntf->GetOptions()->emulateFullscreen
+     && (m_commonIntf->GetCooperativeLevel() & DDSCL_EXCLUSIVE)) {
+      Logger::warn("DDraw7Interface::SetDisplayMode: Host mode switching is unsupported, using borderless fullscreen");
+      m_commonIntf->SetModeChangeUnsupported(true);
+      hr = DD_OK;
+    }
     if (unlikely(FAILED(hr)))
       return hr;
 
     DDrawCommonSurface* ps = m_commonIntf->GetPrimarySurface();
 
-    if (likely(ps != nullptr)) {
+    if (likely(ps != nullptr && !m_commonIntf->GetModeChangeUnsupported())) {
       hr = ps->RefreshSurfaceDescripton(true);
       if (unlikely(FAILED(hr)))
         Logger::warn("DDraw7Interface::SetDisplayMode: Failed to update primary surface desc");

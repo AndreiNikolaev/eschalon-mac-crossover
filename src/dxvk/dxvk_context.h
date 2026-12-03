@@ -758,7 +758,9 @@ namespace dxvk {
       const Rc<DxvkBuffer>&           buffer,
             VkDeviceSize              offset,
             VkDeviceSize              size,
-      const void*                     data);
+      const void*                     data,
+      const Rc<DxvkGpuQuery>&         timestampStart = nullptr,
+      const Rc<DxvkGpuQuery>&         timestampEnd   = nullptr);
 
     /**
      * \brief Updates an depth-stencil image
@@ -975,7 +977,8 @@ namespace dxvk {
      * \param [in] query The timestamp query
      */
     void writeTimestamp(
-      const Rc<DxvkGpuQuery>&   query);
+      const Rc<DxvkGpuQuery>&   query,
+            DxvkCmdBuffer       cmdBuffer = DxvkCmdBuffer::ExecBuffer);
 
     /**
      * \brief Queues a signal

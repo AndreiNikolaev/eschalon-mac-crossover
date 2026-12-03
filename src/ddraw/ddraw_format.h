@@ -2,6 +2,8 @@
 
 #include "ddraw_include.h"
 
+#include "../util/util_env.h"
+
 #include <vector>
 #include <cmath>
 #include <utility>
@@ -771,6 +773,20 @@ namespace dxvk {
     return std::max<DWORD>(1u, backBufferCount);
   }
 
+  // AE: bounded diagnostic timing for legacy upload stages. No upload decision
+  // or lock/copy behavior depends on this logger.
+  inline bool ProfileDDrawUploadStages() {
+    static const bool enabled = env::getEnvVar("DXVK_LOG_UPLOAD_STAGES") == "1";
+    static uint32_t records = 0;
+    return enabled && records++ < 256;
+  }
+
+  inline uint64_t DDrawUploadUs(
+          std::chrono::high_resolution_clock::time_point start) {
+    return std::chrono::duration_cast<std::chrono::microseconds>(
+      std::chrono::high_resolution_clock::now() - start).count();
+  }
+
   inline void BlitToD3D9CubeMap(
         d3d9::IDirect3DCubeTexture9* cubeTex9,
         IDirectDrawSurface7* surface,
@@ -842,14 +858,20 @@ namespace dxvk {
     SurfaceType* parentSurface;
 
     for (uint32_t i = 0; i < mipLevels; i++) {
+      const bool profile = ProfileDDrawUploadStages();
+      auto stageStart = std::chrono::high_resolution_clock::now();
       d3d9::D3DLOCKED_RECT rect9mip;
       // D3DLOCK_DISCARD will get ignored for MANAGED/SYSTEMMEM, but will work on DEFAULT
       HRESULT hr9 = texture9->LockRect(i, &rect9mip, NULL, D3DLOCK_DISCARD);
+      const uint64_t dstLockUs = DDrawUploadUs(stageStart);
       if (likely(SUCCEEDED(hr9))) {
         DescType descMip;
         descMip.dwSize = sizeof(DescType);
+        stageStart = std::chrono::high_resolution_clock::now();
         HRESULT hr = mipMap->Lock(NULL, &descMip, DDLOCK_READONLY, NULL);
+        const uint64_t srcLockUs = DDrawUploadUs(stageStart);
         if (likely(SUCCEEDED(hr))) {
+          stageStart = std::chrono::high_resolution_clock::now();
           // The lock pitch of a DXT surface represents its entire size, apparently
           if (isDXTFormat) {
             const size_t size = static_cast<size_t>(descMip.lPitch);
@@ -873,11 +895,24 @@ namespace dxvk {
             memcpy(rect9mip.pBits, descMip.lpSurface, size);
             //Logger::debug(str::format("BlitToD3D9Texture: Done blitting mip ", i));
           }
+          const uint64_t copyUs = DDrawUploadUs(stageStart);
+          stageStart = std::chrono::high_resolution_clock::now();
           mipMap->Unlock(NULL);
+          const uint64_t srcUnlockUs = DDrawUploadUs(stageStart);
+          stageStart = std::chrono::high_resolution_clock::now();
+          texture9->UnlockRect(i);
+          if (profile)
+            Logger::warn(str::format("AE texture mip=", i,
+              " dst_lock_us=", dstLockUs, " src_lock_us=", srcLockUs,
+              " copy_us=", copyUs, " src_unlock_us=", srcUnlockUs,
+              " dst_unlock_us=", DDrawUploadUs(stageStart),
+              " w=", descMip.dwWidth, " h=", descMip.dwHeight,
+              " pitch7=", descMip.lPitch, " pitch9=", rect9mip.Pitch,
+              " dxt=", isDXTFormat));
         } else {
           Logger::warn(str::format("BlitToD3D9Texture: Failed to lock mip ", i));
+          texture9->UnlockRect(i);
         }
-        texture9->UnlockRect(i);
       } else {
         Logger::warn(str::format("BlitToD3D9Texture: Failed to lock D3D9 mip ", i));
       }
@@ -904,14 +939,28 @@ namespace dxvk {
         d3d9::IDirect3DSurface9* surface9,
         SurfaceType* surface,
         const bool isDXTFormat) {
+    const bool profile = ProfileDDrawUploadStages();
+    auto stageStart = std::chrono::high_resolution_clock::now();
+    d3d9::D3DSURFACE_DESC desc9;
+    HRESULT desc9Hr = surface9->GetDesc(&desc9);
+    if (unlikely(FAILED(desc9Hr))) {
+      Logger::warn("BlitToD3D9Surface: Failed to get D3D9 surface description");
+      return;
+    }
+
     d3d9::D3DLOCKED_RECT rect9;
     // D3DLOCK_DISCARD will get ignored for MANAGED/SYSTEMMEM, but will work on DEFAULT
     HRESULT hr9 = surface9->LockRect(&rect9, NULL, D3DLOCK_DISCARD);
+    const uint64_t dstLockUs = DDrawUploadUs(stageStart);
     if (likely(SUCCEEDED(hr9))) {
       DescType desc;
       desc.dwSize = sizeof(DescType);
+      stageStart = std::chrono::high_resolution_clock::now();
       HRESULT hr = surface->Lock(NULL, &desc, DDLOCK_READONLY, NULL);
+      const uint64_t srcLockUs = DDrawUploadUs(stageStart);
       if (likely(SUCCEEDED(hr))) {
+        stageStart = std::chrono::high_resolution_clock::now();
+        const uint32_t copyHeight = std::min<uint32_t>(desc.dwHeight, desc9.Height);
         // The lock pitch of a DXT surface represents its entire size, apparently
         if (isDXTFormat) {
           const size_t size = static_cast<size_t>(desc.lPitch);
@@ -924,39 +973,81 @@ namespace dxvk {
           uint8_t* data7 = reinterpret_cast<uint8_t*>(desc.lpSurface);
 
           const size_t copyPitch = std::min<size_t>(desc.lPitch, rect9.Pitch);
-          for (uint32_t h = 0; h < desc.dwHeight; h++) {
+          for (uint32_t h = 0; h < copyHeight; h++) {
             memcpy(data9, data7, copyPitch);
             data9 += rect9.Pitch;
             data7 += desc.lPitch;
           }
           //Logger::debug("BlitToD3D9Surface: Done blitting surface row by row");
         } else {
-          const size_t size = static_cast<size_t>(desc.dwHeight * desc.lPitch);
+          const size_t size = static_cast<size_t>(copyHeight * desc.lPitch);
           memcpy(rect9.pBits, desc.lpSurface, size);
           //Logger::debug("BlitToD3D9Surface: Done blitting surface");
         }
+        const uint64_t copyUs = DDrawUploadUs(stageStart);
+        stageStart = std::chrono::high_resolution_clock::now();
         surface->Unlock(NULL);
+        const uint64_t srcUnlockUs = DDrawUploadUs(stageStart);
+        stageStart = std::chrono::high_resolution_clock::now();
+        surface9->UnlockRect();
+        if (profile)
+          Logger::warn(str::format("AE surface dst_lock_us=", dstLockUs,
+            " src_lock_us=", srcLockUs, " copy_us=", copyUs,
+            " src_unlock_us=", srcUnlockUs,
+            " dst_unlock_us=", DDrawUploadUs(stageStart),
+            " w=", desc.dwWidth, " h=", desc.dwHeight,
+            " pitch7=", desc.lPitch, " pitch9=", rect9.Pitch,
+            " dxt=", isDXTFormat));
       } else {
         Logger::warn("BlitToD3D9Surface: Failed to lock surface");
+        surface9->UnlockRect();
       }
-      surface9->UnlockRect();
     } else {
       Logger::warn("BlitToD3D9Surface: Failed to lock D3D9 surface");
     }
   }
+
+  void AddDDrawEventTime(int event, uint64_t elapsedUs);
 
   template <typename SurfaceType, typename DescType>
   inline void BlitToDDrawSurface(
         SurfaceType* surface,
         d3d9::IDirect3DSurface9* surface9,
         const bool isDXTFormat) {
+    const std::string actionControlPath = env::getEnvVar("DXVK_ACTION_TRACE_CONTROL");
+    static std::atomic<uint32_t> actionRecords = 0;
+    const bool actionProfile = env::getEnvVar("DXVK_LOG_ACTION_STAGES") == "1"
+      && (actionControlPath.empty()
+       || GetFileAttributesA(actionControlPath.c_str()) != INVALID_FILE_ATTRIBUTES)
+      && actionRecords.fetch_add(1, std::memory_order_relaxed) < 4096;
+    const auto actionStart = std::chrono::high_resolution_clock::now();
+    uint64_t appLockUs = 0, d3dLockUs = 0, copyUs = 0, d3dUnlockUs = 0, appUnlockUs = 0;
+    d3d9::D3DSURFACE_DESC desc9;
+    HRESULT desc9Hr = surface9->GetDesc(&desc9);
+    if (unlikely(FAILED(desc9Hr))) {
+      Logger::warn("BlitToDDrawSurface: Failed to get D3D9 surface description");
+      return;
+    }
+
     DescType desc;
     desc.dwSize = sizeof(DescType);
+    auto start = std::chrono::high_resolution_clock::now();
     HRESULT hr = surface->Lock(NULL, &desc, DDLOCK_WRITEONLY, NULL);
+    appLockUs = std::chrono::duration_cast<std::chrono::microseconds>(
+      std::chrono::high_resolution_clock::now() - start).count();
+    AddDDrawEventTime(4, std::chrono::duration_cast<std::chrono::microseconds>(
+      std::chrono::high_resolution_clock::now() - start).count());
     if (likely(SUCCEEDED(hr))) {
       d3d9::D3DLOCKED_RECT rect9;
+      start = std::chrono::high_resolution_clock::now();
       HRESULT hr9 = surface9->LockRect(&rect9, NULL, D3DLOCK_READONLY);
+      d3dLockUs = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::high_resolution_clock::now() - start).count();
+      AddDDrawEventTime(5, std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::high_resolution_clock::now() - start).count());
       if (likely(SUCCEEDED(hr9))) {
+        start = std::chrono::high_resolution_clock::now();
+        const uint32_t copyHeight = std::min<uint32_t>(desc.dwHeight, desc9.Height);
         // The lock pitch of a DXT surface represents its entire size, apparently
         if (unlikely(isDXTFormat)) {
           const size_t size = static_cast<size_t>(desc.lPitch);
@@ -969,24 +1060,46 @@ namespace dxvk {
           uint8_t* data9 = reinterpret_cast<uint8_t*>(rect9.pBits);
 
           const size_t copyPitch = std::min<size_t>(desc.lPitch, rect9.Pitch);
-          for (uint32_t h = 0; h < desc.dwHeight; h++) {
+          for (uint32_t h = 0; h < copyHeight; h++) {
             memcpy(data7, data9, copyPitch);
             data7 += desc.lPitch;
             data9 += rect9.Pitch;
           }
           //Logger::debug("BlitToDDrawSurface: Done blitting surface row by row");
         } else {
-          const size_t size = static_cast<size_t>(desc.dwHeight * desc.lPitch);
+          const size_t size = static_cast<size_t>(copyHeight * desc.lPitch);
           memcpy(desc.lpSurface, rect9.pBits, size);
           //Logger::debug("BlitToDDrawSurface: Done blitting surface");
         }
+        copyUs = std::chrono::duration_cast<std::chrono::microseconds>(
+          std::chrono::high_resolution_clock::now() - start).count();
+        AddDDrawEventTime(6, std::chrono::duration_cast<std::chrono::microseconds>(
+          std::chrono::high_resolution_clock::now() - start).count());
+        start = std::chrono::high_resolution_clock::now();
         surface9->UnlockRect();
+        d3dUnlockUs = std::chrono::duration_cast<std::chrono::microseconds>(
+          std::chrono::high_resolution_clock::now() - start).count();
       } else {
         Logger::warn("BlitToDDrawSurface: Failed to lock D3D9 surface");
       }
+      start = std::chrono::high_resolution_clock::now();
       surface->Unlock(NULL);
+      appUnlockUs = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::high_resolution_clock::now() - start).count();
     } else {
       Logger::warn("BlitToDDrawSurface: Failed to lock surface");
+    }
+    if (actionProfile) {
+      const uint64_t tsUs = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+      const uint64_t totalUs = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::high_resolution_clock::now() - actionStart).count();
+      Logger::warn(str::format("AU ddraw_download ts_us=", tsUs,
+        " total_us=", totalUs, " app_lock_us=", appLockUs,
+        " d3d_lock_us=", d3dLockUs, " copy_us=", copyUs,
+        " d3d_unlock_us=", d3dUnlockUs, " app_unlock_us=", appUnlockUs,
+        " w=", desc.dwWidth, " h=", desc.dwHeight, " pitch7=", desc.lPitch,
+        " src_w=", desc9.Width, " src_h=", desc9.Height));
     }
   }
 

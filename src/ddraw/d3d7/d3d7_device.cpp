@@ -9,6 +9,8 @@
 
 namespace dxvk {
 
+  void AddD3D7ApiCount(uint32_t operation, uint64_t count = 1);
+
   D3D7Device::D3D7Device(
         D3DCommonDevice* commonD3DDevice,
         Com<IDirect3DDevice7>&& d3d7DeviceProxy,
@@ -230,6 +232,7 @@ namespace dxvk {
   }
 
   HRESULT STDMETHODCALLTYPE D3D7Device::BeginScene() {
+    AddD3D7ApiCount(6);
     D3DDeviceLock lock = LockDevice();
 
     RefreshLastUsedDevice();
@@ -247,6 +250,7 @@ namespace dxvk {
   }
 
   HRESULT STDMETHODCALLTYPE D3D7Device::EndScene() {
+    AddD3D7ApiCount(7);
     D3DDeviceLock lock = LockDevice();
 
     RefreshLastUsedDevice();
@@ -280,6 +284,7 @@ namespace dxvk {
   }
 
   HRESULT STDMETHODCALLTYPE D3D7Device::SetRenderTarget(IDirectDrawSurface7 *surface, DWORD flags) {
+    AddD3D7ApiCount(8);
     D3DDeviceLock lock = LockDevice();
 
     if (unlikely(surface == nullptr))
@@ -348,6 +353,7 @@ namespace dxvk {
   }
 
   HRESULT STDMETHODCALLTYPE D3D7Device::Clear(DWORD count, D3DRECT *rects, DWORD flags, D3DCOLOR color, D3DVALUE z, DWORD stencil) {
+    AddD3D7ApiCount(9);
     D3DDeviceLock lock = LockDevice();
 
     // D3D7 and later fast skip
@@ -406,6 +412,7 @@ namespace dxvk {
   }
 
   HRESULT STDMETHODCALLTYPE D3D7Device::SetViewport(D3DVIEWPORT7 *data) {
+    AddD3D7ApiCount(10);
     D3DDeviceLock lock = LockDevice();
 
     if (unlikely(data == nullptr))
@@ -499,6 +506,7 @@ namespace dxvk {
   }
 
   HRESULT STDMETHODCALLTYPE D3D7Device::SetRenderState(D3DRENDERSTATETYPE dwRenderStateType, DWORD dwRenderState) {
+    AddD3D7ApiCount(13);
     D3DDeviceLock lock = LockDevice();
 
     d3d9::D3DRENDERSTATETYPE State9 = d3d9::D3DRENDERSTATETYPE(dwRenderStateType);
@@ -966,6 +974,8 @@ namespace dxvk {
   }
 
   HRESULT STDMETHODCALLTYPE D3D7Device::DrawPrimitive(D3DPRIMITIVETYPE d3dptPrimitiveType, DWORD dwVertexTypeDesc, LPVOID lpvVertices, DWORD dwVertexCount, DWORD dwFlags) {
+    AddD3D7ApiCount(0);
+    AddD3D7ApiCount(15, dwVertexCount);
     D3DDeviceLock lock = LockDevice();
 
     RefreshLastUsedDevice();
@@ -998,6 +1008,8 @@ namespace dxvk {
   }
 
   HRESULT STDMETHODCALLTYPE D3D7Device::DrawIndexedPrimitive(D3DPRIMITIVETYPE d3dptPrimitiveType, DWORD dwVertexTypeDesc, LPVOID lpvVertices, DWORD dwVertexCount, LPWORD lpwIndices, DWORD dwIndexCount, DWORD dwFlags) {
+    AddD3D7ApiCount(1);
+    AddD3D7ApiCount(15, dwVertexCount);
     D3DDeviceLock lock = LockDevice();
 
     RefreshLastUsedDevice();
@@ -1060,6 +1072,8 @@ namespace dxvk {
   }
 
   HRESULT STDMETHODCALLTYPE D3D7Device::DrawPrimitiveStrided(D3DPRIMITIVETYPE d3dptPrimitiveType, DWORD dwVertexTypeDesc, LPD3DDRAWPRIMITIVESTRIDEDDATA lpVertexArray, DWORD dwVertexCount, DWORD dwFlags) {
+    AddD3D7ApiCount(2);
+    AddD3D7ApiCount(15, dwVertexCount);
     D3DDeviceLock lock = LockDevice();
 
     RefreshLastUsedDevice();
@@ -1095,6 +1109,8 @@ namespace dxvk {
   }
 
   HRESULT STDMETHODCALLTYPE D3D7Device::DrawIndexedPrimitiveStrided(D3DPRIMITIVETYPE d3dptPrimitiveType, DWORD dwVertexTypeDesc, LPD3DDRAWPRIMITIVESTRIDEDDATA lpVertexArray, DWORD dwVertexCount, LPWORD lpwIndices, DWORD dwIndexCount, DWORD dwFlags) {
+    AddD3D7ApiCount(3);
+    AddD3D7ApiCount(15, dwVertexCount);
     D3DDeviceLock lock = LockDevice();
 
     RefreshLastUsedDevice();
@@ -1134,6 +1150,8 @@ namespace dxvk {
   }
 
   HRESULT STDMETHODCALLTYPE D3D7Device::DrawPrimitiveVB(D3DPRIMITIVETYPE d3dptPrimitiveType, LPDIRECT3DVERTEXBUFFER7 lpd3dVertexBuffer, DWORD dwStartVertex, DWORD dwNumVertices, DWORD dwFlags) {
+    AddD3D7ApiCount(4);
+    AddD3D7ApiCount(15, dwNumVertices);
     D3DDeviceLock lock = LockDevice();
 
     RefreshLastUsedDevice();
@@ -1179,6 +1197,8 @@ namespace dxvk {
   }
 
   HRESULT STDMETHODCALLTYPE D3D7Device::DrawIndexedPrimitiveVB(D3DPRIMITIVETYPE d3dptPrimitiveType, LPDIRECT3DVERTEXBUFFER7 lpd3dVertexBuffer, DWORD dwStartVertex, DWORD dwNumVertices, LPWORD lpwIndices, DWORD dwIndexCount, DWORD dwFlags) {
+    AddD3D7ApiCount(5);
+    AddD3D7ApiCount(15, dwNumVertices);
     D3DDeviceLock lock = LockDevice();
 
     RefreshLastUsedDevice();
@@ -1280,6 +1300,7 @@ namespace dxvk {
   }
 
   HRESULT STDMETHODCALLTYPE D3D7Device::SetTexture(DWORD stage, IDirectDrawSurface7 *surface) {
+    AddD3D7ApiCount(11);
     D3DDeviceLock lock = LockDevice();
 
     if (unlikely(stage >= ddrawCaps::TextureStageCount))
@@ -1428,6 +1449,7 @@ namespace dxvk {
   }
 
   HRESULT STDMETHODCALLTYPE D3D7Device::SetTextureStageState(DWORD dwStage, D3DTEXTURESTAGESTATETYPE d3dTexStageStateType, DWORD dwState) {
+    AddD3D7ApiCount(12);
     d3d9::IDirect3DDevice9* device9 = m_commonD3DDevice->GetD3D9Device();
 
     // In the case of D3DTSS_ADDRESS, which is exclusive to D3D7

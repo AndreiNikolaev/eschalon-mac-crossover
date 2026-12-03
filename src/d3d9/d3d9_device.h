@@ -662,6 +662,9 @@ namespace dxvk {
       return m_dxvkDevice;
     }
 
+    // Experimental managed-texture mapping-buffer initialization.
+    void PrepareManagedTexture(D3D9CommonTexture* pResource);
+
     D3D9_VK_FORMAT_MAPPING LookupFormat(
       D3D9Format            Format) const;
 
@@ -671,7 +674,8 @@ namespace dxvk {
     bool WaitForResource(
       const Rc<DxvkResource>&                 Resource,
             uint64_t                          SequenceNumber,
-            DWORD                             MapFlags);
+            DWORD                             MapFlags,
+            bool                              ProfileImageLock = false);
 
     /**
      * \brief Locks a subresource of an image
@@ -929,6 +933,7 @@ namespace dxvk {
 
     HRESULT SetColorKeyState(DWORD stage, bool colorKeyState) {
       if (unlikely(m_useColorKey[stage] != colorKeyState)) {
+        FlushUpBatch();
         m_useColorKey[stage] = colorKeyState;
         m_flags.set(D3D9DeviceFlag::DirtyFFPixelShader);
       }
@@ -937,6 +942,7 @@ namespace dxvk {
 
     HRESULT SetColorKey(DWORD stage, DWORD colorKeyLow, DWORD colorKeyHigh) {
       if (unlikely(m_colorKeyLow[stage] != colorKeyLow || m_colorKeyHigh[stage] != colorKeyHigh)) {
+        FlushUpBatch();
         m_colorKeyLow[stage] = colorKeyLow;
         m_colorKeyHigh[stage] = colorKeyHigh;
         m_flags.set(D3D9DeviceFlag::DirtyFFPixelShader);
@@ -945,11 +951,13 @@ namespace dxvk {
     }
 
     HRESULT SetLegacyLightsState(bool legacyLightState) {
+      FlushUpBatch();
       m_useLegacyLights = legacyLightState;
       return D3D_OK;
     }
 
     HRESULT SetAlternatePixelCenter(bool alternatePixelCenter) {
+      FlushUpBatch();
       m_alternatePixelCenter = alternatePixelCenter;
       return D3D_OK;
     }
@@ -968,6 +976,17 @@ namespace dxvk {
 
   private:
 
+    static constexpr uint32_t MaxBatchedUpVertices = 1024;
+    static constexpr uint32_t MaxBatchedUpBytes    = 64 * 1024;
+
+    struct D3D9UpBatch {
+      D3DPRIMITIVETYPE     primitiveType = D3DPT_POINTLIST;
+      uint32_t             stride = 0;
+      uint32_t             vertexCount = 0;
+      uint32_t             primitiveCount = 0;
+      std::vector<uint8_t> vertices;
+    };
+
     DxvkCsChunkRef AllocCsChunk() {
       DxvkCsChunk* chunk = m_csChunkPool.allocChunk(DxvkCsChunkFlag::SingleUse);
       return DxvkCsChunkRef(chunk, &m_csChunkPool);
@@ -975,6 +994,9 @@ namespace dxvk {
 
     template<typename Cmd>
     void EmitCs(Cmd&& command) {
+      if (!m_emittingUpBatch)
+        FlushUpBatch();
+
       if (unlikely(!m_csChunk->push(command))) {
         EmitCsChunk(std::move(m_csChunk));
 
@@ -982,6 +1004,8 @@ namespace dxvk {
         m_csChunk->push(command);
       }
     }
+
+    void FlushUpBatch();
 
     void EmitCsChunk(DxvkCsChunkRef&& chunk);
 
@@ -1227,6 +1251,17 @@ namespace dxvk {
     Rc<D3D9ShaderModuleSet>         m_shaderModules;
 
     Rc<DxvkBuffer>                  m_vsClipPlanes;
+
+    D3D9UpBatch                     m_upBatch;
+    bool                            m_emittingUpBatch = false;
+
+    std::array<Rc<DxvkGpuQuery>, 4> m_gpuTimestampQueries;
+    std::array<Rc<DxvkGpuQuery>, 2> m_readbackTimestampQueries;
+    Rc<DxvkGpuQuery>                  m_frameStartTimestampQuery;
+    bool                            m_frameStartTimestampPending = false;
+    bool                            m_gpuTimestampPending = false;
+    bool                            m_gpuTimestampRecorded = false;
+    uint32_t                        m_gpuTimestampUpDrawIndex = 0;
 
     Rc<DxvkBuffer>                  m_vsFixedFunction;
     Rc<DxvkBuffer>                  m_vsVertexBlend;

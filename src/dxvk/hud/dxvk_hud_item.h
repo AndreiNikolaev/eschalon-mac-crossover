@@ -1,5 +1,6 @@
 #pragma once
 
+#include <fstream>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -233,6 +234,17 @@ namespace dxvk::hud {
 
     std::array<float, NumDataPoints>  m_dataPoints  = {};
     uint32_t                          m_dataPointId = 0;
+
+    std::ofstream                     m_frameTimeLog;
+    uint64_t                          m_frameTimeLogIndex = 0;
+    bool                              m_frameTimeLogFirst = true;
+    using DDrawSnapshot = BOOL (__stdcall *)(uint64_t*, uint64_t*);
+    using D3D7Snapshot = BOOL (__stdcall *)(uint64_t*);
+    DDrawSnapshot                     m_ddrawSnapshot = nullptr;
+    DDrawSnapshot                     m_d3d9LockProfileSnapshot = nullptr;
+    D3D7Snapshot                      m_d3d7Snapshot = nullptr;
+    D3D7Snapshot                      m_csRenderPassSnapshot = nullptr;
+    D3D7Snapshot                      m_gpuTimestampSnapshot = nullptr;
 
   };
 

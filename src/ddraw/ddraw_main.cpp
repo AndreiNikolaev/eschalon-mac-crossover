@@ -12,6 +12,73 @@ namespace dxvk {
 
   Logger Logger::s_instance("ddraw.log");
 
+  // Temporary, opt-in event timing for Eschalon diagnostics. These counters do
+  // not affect rendering; the HUD frame-time CSV reads and resets them.
+  static uint64_t s_downloadUs = 0;
+  static uint64_t s_uploadUs = 0;
+  static uint64_t s_presentUs = 0;
+  static uint64_t s_downloadCount = 0;
+  static uint64_t s_uploadCount = 0;
+  static uint64_t s_presentCount = 0;
+  static uint64_t s_downloadCallers[6] = { };
+  static uint64_t s_lockFlagsSeen = 0;
+  static uint64_t s_d3d7ApiCounts[16] = { };
+
+  void AddDDrawLockFlags(uint32_t flags) {
+    s_lockFlagsSeen |= flags;
+  }
+
+  void AddDDrawDownloadCaller(uint32_t caller) {
+    if (caller < std::size(s_downloadCallers))
+      s_downloadCallers[caller]++;
+  }
+
+  void AddD3D7ApiCount(uint32_t operation, uint64_t count = 1) {
+    if (operation < std::size(s_d3d7ApiCounts))
+      s_d3d7ApiCounts[operation] += count;
+  }
+
+  void AddDDrawEventTime(int event, uint64_t elapsedUs) {
+    switch (event) {
+      case 0: s_downloadUs += elapsedUs; s_downloadCount++; break;
+      case 1: s_uploadUs += elapsedUs; s_uploadCount++; break;
+      case 2: s_presentUs += elapsedUs; s_presentCount++; break;
+      case 4: s_downloadCallers[0] += elapsedUs; break;
+      case 5: s_downloadCallers[1] += elapsedUs; break;
+      case 6: s_downloadCallers[2] += elapsedUs; break;
+    }
+  }
+
+  bool GetDDrawEventSnapshot(uint64_t* timesUs, uint64_t* counts) {
+    timesUs[0] = s_downloadUs;
+    timesUs[1] = s_uploadUs;
+    timesUs[2] = s_presentUs;
+    counts[0] = s_downloadCount;
+    counts[1] = s_uploadCount;
+    counts[2] = s_presentCount;
+    for (uint32_t i = 0; i < std::size(s_downloadCallers); i++)
+      counts[3 + i] = s_downloadCallers[i];
+    counts[9] = s_lockFlagsSeen;
+    s_downloadUs = 0;
+    s_uploadUs = 0;
+    s_presentUs = 0;
+    s_downloadCount = 0;
+    s_uploadCount = 0;
+    s_presentCount = 0;
+    for (auto& count : s_downloadCallers)
+      count = 0;
+    s_lockFlagsSeen = 0;
+    return true;
+  }
+
+  bool GetD3D7ApiSnapshot(uint64_t* counts) {
+    for (uint32_t i = 0; i < std::size(s_d3d7ApiCounts); i++) {
+      counts[i] = s_d3d7ApiCounts[i];
+      s_d3d7ApiCounts[i] = 0;
+    }
+    return true;
+  }
+
   HMODULE GetProxiedDDrawModule() {
     static HMODULE hDDraw = nullptr;
 
@@ -347,6 +414,16 @@ extern "C" {
 
   DLLEXPORT HRESULT __stdcall DirectDrawCreateEx(GUID *lpGUID, LPVOID *lplpDD, REFIID iid, IUnknown *pUnkOuter) {
     return dxvk::CreateDirectDrawEx(lpGUID, lplpDD, iid, pUnkOuter);
+  }
+
+  // Diagnostic-only, private export. Not part of the D7VK public API.
+  DLLEXPORT BOOL __stdcall DXVK_DDrawGetEventSnapshot(uint64_t* timesUs, uint64_t* counts) {
+    return dxvk::GetDDrawEventSnapshot(timesUs, counts) ? TRUE : FALSE;
+  }
+
+  // Diagnostic-only, private export. Not part of the D7VK public API.
+  DLLEXPORT BOOL __stdcall DXVK_D3D7GetApiSnapshot(uint64_t* counts) {
+    return dxvk::GetD3D7ApiSnapshot(counts) ? TRUE : FALSE;
   }
 
   DLLEXPORT HRESULT __stdcall DirectDrawEnumerateA(LPDDENUMCALLBACKA lpCallback, LPVOID lpContext) {

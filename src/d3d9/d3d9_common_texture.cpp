@@ -6,6 +6,8 @@
 #include "../util/util_shared_res.h"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 
 namespace dxvk {
 
@@ -196,6 +198,10 @@ namespace dxvk {
     if (m_buffers[Subresource] != nullptr)
       return false;
 
+    const bool profile = env::getEnvVar("DXVK_LOG_UPLOAD_STAGES") == "1"
+                      && IsManaged();
+    const auto createStart = std::chrono::high_resolution_clock::now();
+
     DxvkBufferCreateInfo info;
     info.size   = GetMipSize(Subresource);
     info.usage  = VK_BUFFER_USAGE_TRANSFER_SRC_BIT
@@ -214,8 +220,28 @@ namespace dxvk {
                                   | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
                                   | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
 
+    info.importHostMemory = IsManaged()
+      && m_device->GetDXVKDevice()->adapter()->matchesDriver(VK_DRIVER_ID_MOLTENVK)
+      && env::getEnvVar("DXVK_MANAGED_HOST_IMPORT") == "1";
+
     m_buffers[Subresource] = m_device->GetDXVKDevice()->createBuffer(info, memType);
+    const auto bufferEnd = std::chrono::high_resolution_clock::now();
     m_mappedSlices[Subresource] = m_buffers[Subresource]->getSliceHandle();
+
+    const uint64_t createUs = std::chrono::duration_cast<std::chrono::microseconds>(
+      bufferEnd - createStart).count();
+    static std::atomic<uint32_t> records = 0;
+    if (profile && createUs >= 10000
+     && records.fetch_add(1, std::memory_order_relaxed) < 128) {
+      Logger::warn(str::format("AI mapping_buffer total_us=",
+        std::chrono::duration_cast<std::chrono::microseconds>(
+          std::chrono::high_resolution_clock::now() - createStart).count(),
+        " create_us=", createUs,
+        " subresource=", Subresource, " size=", info.size,
+        " w=", m_desc.Width, " h=", m_desc.Height,
+        " mips=", m_desc.MipLevels, " format=", m_desc.Format,
+        " pool=", m_desc.Pool));
+    }
 
     return true;
   }

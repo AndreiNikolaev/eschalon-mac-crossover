@@ -25,12 +25,222 @@
 #include "d3d9_initializer.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cfloat>
+#include <chrono>
 #ifdef MSC_VER
 #pragma fenv_access (on)
 #endif
 
 namespace dxvk {
+
+  static bool ProfileD3D9Actions() {
+    static const bool enabled = env::getEnvVar("DXVK_LOG_ACTION_STAGES") == "1";
+    if (!enabled)
+      return false;
+    static const std::string controlPath = env::getEnvVar("DXVK_ACTION_TRACE_CONTROL");
+    return controlPath.empty()
+        || GetFileAttributesA(controlPath.c_str()) != INVALID_FILE_ATTRIBUTES;
+  }
+
+  // Temporary opt-in lock-stage profiling for Eschalon. No rendering or
+  // synchronization decisions depend on these counters.
+  constexpr uint32_t D3D9LockProfileStages = 10;
+
+  struct D3D9LockProfile {
+    std::atomic<uint64_t> times[D3D9LockProfileStages]  = { };
+    std::atomic<uint64_t> counts[D3D9LockProfileStages] = { };
+  };
+
+  static D3D9LockProfile s_lockProfile;
+  static thread_local D3D9LockProfile* s_activeLockProfile = nullptr;
+
+  static uint64_t GetLockProfileElapsedUs(
+          std::chrono::high_resolution_clock::time_point start) {
+    return std::chrono::duration_cast<std::chrono::microseconds>(
+      std::chrono::high_resolution_clock::now() - start).count();
+  }
+
+  static uint64_t GetLockProfileElapsedUs(
+          std::chrono::high_resolution_clock::time_point start,
+          std::chrono::high_resolution_clock::time_point end) {
+    return std::chrono::duration_cast<std::chrono::microseconds>(
+      end - start).count();
+  }
+
+  static uint64_t GetLockProfileThreadUs() {
+    FILETIME creationTime = { };
+    FILETIME exitTime = { };
+    FILETIME kernelTime = { };
+    FILETIME userTime = { };
+
+    if (!GetThreadTimes(GetCurrentThread(), &creationTime, &exitTime,
+                        &kernelTime, &userTime))
+      return 0;
+
+    ULARGE_INTEGER kernel = { };
+    ULARGE_INTEGER user = { };
+    kernel.LowPart = kernelTime.dwLowDateTime;
+    kernel.HighPart = kernelTime.dwHighDateTime;
+    user.LowPart = userTime.dwLowDateTime;
+    user.HighPart = userTime.dwHighDateTime;
+    return (kernel.QuadPart + user.QuadPart) / 10;
+  }
+
+  static void AddD3D9LockProfileTime(
+          uint32_t                              stage,
+          std::chrono::high_resolution_clock::time_point start,
+          uint64_t                              count = 1) {
+    if (s_activeLockProfile == nullptr)
+      return;
+
+    s_activeLockProfile->times[stage].fetch_add(GetLockProfileElapsedUs(start), std::memory_order_relaxed);
+    s_activeLockProfile->counts[stage].fetch_add(count, std::memory_order_relaxed);
+  }
+
+  class D3D9LockProfileScope {
+  public:
+    explicit D3D9LockProfileScope(bool enabled)
+      : m_enabled(enabled) {
+      if (m_enabled) {
+        m_previous = s_activeLockProfile;
+        s_activeLockProfile = &m_profile;
+        m_start = std::chrono::high_resolution_clock::now();
+      }
+    }
+
+    ~D3D9LockProfileScope() {
+      if (!m_enabled)
+        return;
+
+      m_profile.times[5].store(GetLockProfileElapsedUs(m_start), std::memory_order_relaxed);
+      m_profile.counts[5].store(1, std::memory_order_relaxed);
+      for (uint32_t i = 0; i < D3D9LockProfileStages; i++) {
+        s_lockProfile.times[i].fetch_add(m_profile.times[i].load(std::memory_order_relaxed), std::memory_order_relaxed);
+        s_lockProfile.counts[i].fetch_add(m_profile.counts[i].load(std::memory_order_relaxed), std::memory_order_relaxed);
+      }
+      s_activeLockProfile = m_previous;
+      if (ProfileD3D9Actions()) {
+        static std::atomic<uint32_t> records = 0;
+        if (records.fetch_add(1, std::memory_order_relaxed) < 4096) {
+          const uint64_t tsUs = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+          Logger::warn(str::format("AU readonly_lock ts_us=", tsUs,
+            " total_us=", m_profile.times[5].load(std::memory_order_relaxed),
+            " alloc_us=", m_profile.times[0].load(std::memory_order_relaxed),
+            " record_us=", m_profile.times[1].load(std::memory_order_relaxed),
+            " cs_us=", m_profile.times[2].load(std::memory_order_relaxed),
+            " flush_us=", m_profile.times[3].load(std::memory_order_relaxed),
+            " gpu_us=", m_profile.times[4].load(std::memory_order_relaxed)));
+        }
+      }
+    }
+
+  private:
+    bool m_enabled = false;
+    D3D9LockProfile m_profile;
+    D3D9LockProfile* m_previous = nullptr;
+    std::chrono::high_resolution_clock::time_point m_start;
+  };
+
+  struct D3D9ManagedLockProfile {
+    bool     enabled = false;
+    uint32_t subresource = 0;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint32_t format = 0;
+    DWORD    entryFlags = 0;
+    bool     alloced = false;
+    uint64_t deviceLockUs = 0;
+    uint64_t upFlushUs = 0;
+    uint64_t createUs = 0;
+    uint64_t clearUs = 0;
+    uint64_t clearThreadUs = 0;
+    uint64_t clearBytes = 0;
+    uint32_t threadId = 0;
+    uint64_t readbackRecordUs = 0;
+    uint64_t waitUs = 0;
+    uint64_t waitFlushUs = 0;
+    uint64_t waitCsUs = 0;
+    uint64_t waitGpuUs = 0;
+    bool     needsReadback = false;
+    std::chrono::high_resolution_clock::time_point start;
+  };
+
+  static thread_local D3D9ManagedLockProfile* s_activeManagedLock = nullptr;
+
+  class D3D9ManagedLockScope {
+  public:
+    D3D9ManagedLockScope(
+            bool                          enabled,
+      const D3D9_COMMON_TEXTURE_DESC&       desc,
+            uint32_t                      subresource,
+            DWORD                         flags) {
+      if (!enabled || desc.Pool != D3DPOOL_MANAGED)
+        return;
+
+      static std::atomic<uint32_t> records = 0;
+      if (records.fetch_add(1, std::memory_order_relaxed) >= 4096)
+        return;
+
+      m_profile.enabled = true;
+      m_profile.subresource = subresource;
+      m_profile.width = desc.Width;
+      m_profile.height = desc.Height;
+      m_profile.format = uint32_t(desc.Format);
+      m_profile.entryFlags = flags;
+      m_profile.start = std::chrono::high_resolution_clock::now();
+      m_previous = s_activeManagedLock;
+      s_activeManagedLock = &m_profile;
+    }
+
+    ~D3D9ManagedLockScope() {
+      if (!m_profile.enabled)
+        return;
+
+      s_activeManagedLock = m_previous;
+      Logger::warn(str::format("AG managed total_us=", GetLockProfileElapsedUs(m_profile.start),
+        " device_lock_us=", m_profile.deviceLockUs,
+        " up_flush_us=", m_profile.upFlushUs,
+        " create_us=", m_profile.createUs, " alloced=", m_profile.alloced,
+        " clear_us=", m_profile.clearUs,
+        " clear_thread_us=", m_profile.clearThreadUs,
+        " clear_bytes=", m_profile.clearBytes,
+        " thread_id=", m_profile.threadId,
+        " readback_record_us=", m_profile.readbackRecordUs,
+        " wait_us=", m_profile.waitUs,
+        " wait_flush_us=", m_profile.waitFlushUs,
+        " wait_cs_us=", m_profile.waitCsUs,
+        " wait_gpu_us=", m_profile.waitGpuUs,
+        " needs_readback=", m_profile.needsReadback,
+        " subresource=", m_profile.subresource,
+        " w=", m_profile.width, " h=", m_profile.height,
+        " format=", m_profile.format, " flags=", m_profile.entryFlags));
+    }
+
+    D3D9ManagedLockProfile& Profile() { return m_profile; }
+
+  private:
+    D3D9ManagedLockProfile  m_profile;
+    D3D9ManagedLockProfile* m_previous = nullptr;
+  };
+
+  bool GetD3D9LockProfileSnapshot(uint64_t* timesUs, uint64_t* counts) {
+    for (uint32_t i = 0; i < D3D9LockProfileStages; i++) {
+      timesUs[i] = s_lockProfile.times[i].exchange(0, std::memory_order_relaxed);
+      counts[i] = s_lockProfile.counts[i].exchange(0, std::memory_order_relaxed);
+    }
+    return true;
+  }
+
+  // 0-1: update/draw GPU time in us; 2-3: sample/failure counts.
+  static std::atomic<uint64_t> s_gpuTimestampProfile[4] = { };
+
+  bool GetD3D9GpuTimestampSnapshot(uint64_t* counts) {
+    for (uint32_t i = 0; i < std::size(s_gpuTimestampProfile); i++)
+      counts[i] = s_gpuTimestampProfile[i].exchange(0, std::memory_order_relaxed);
+    return true;
+  }
 
   D3D9DeviceEx::D3D9DeviceEx(
           D3D9InterfaceEx*       pParent,
@@ -77,6 +287,21 @@ namespace dxvk {
       loState.logicOp       = VK_LOGIC_OP_CLEAR;
       ctx->setLogicOpState(loState);
     });
+
+    if (m_d3d9Options.profileGpuTimestamps) {
+      for (auto& query : m_gpuTimestampQueries) {
+        query = m_dxvkDevice->createGpuQuery(
+          VK_QUERY_TYPE_TIMESTAMP, 0, 0);
+      }
+
+      for (auto& query : m_readbackTimestampQueries) {
+        query = m_dxvkDevice->createGpuQuery(
+          VK_QUERY_TYPE_TIMESTAMP, 0, 0);
+      }
+
+      m_frameStartTimestampQuery = m_dxvkDevice->createGpuQuery(
+        VK_QUERY_TYPE_TIMESTAMP, 0, 0);
+    }
 
     if (!(BehaviorFlags & D3DCREATE_FPU_PRESERVE))
       SetupFPU();
@@ -425,6 +650,7 @@ namespace dxvk {
   HRESULT STDMETHODCALLTYPE D3D9DeviceEx::Reset(D3DPRESENT_PARAMETERS* pPresentationParameters) {
     D3D9DeviceLock lock = LockDevice();
 
+    FlushUpBatch();
     m_flags.clr(D3D9DeviceFlag::InScene);
     m_cursor.ResetCursor();
 
@@ -550,10 +776,26 @@ namespace dxvk {
       if (unlikely(pSharedHandle != nullptr && Pool != D3DPOOL_DEFAULT))
         return D3DERR_INVALIDCALL;
 
+      const bool profileTexture = env::getEnvVar("DXVK_LOG_UPLOAD_STAGES") == "1";
+      const auto constructStart = std::chrono::high_resolution_clock::now();
       const Com<D3D9Texture2D> texture = new D3D9Texture2D(this, &desc, pSharedHandle);
+      const auto initStart = std::chrono::high_resolution_clock::now();
 
       m_initializer->InitTexture(texture->GetCommonTexture(), initialData);
+      const auto prepareStart = std::chrono::high_resolution_clock::now();
+      PrepareManagedTexture(texture->GetCommonTexture());
+      const auto prepareEnd = std::chrono::high_resolution_clock::now();
       *ppTexture = texture.ref();
+
+      static std::atomic<uint32_t> textureRecords = 0;
+      if (profileTexture && textureRecords.fetch_add(1, std::memory_order_relaxed) < 256) {
+        Logger::warn(str::format("AI texture total_us=", GetLockProfileElapsedUs(constructStart),
+          " construct_us=", GetLockProfileElapsedUs(constructStart, initStart),
+          " init_us=", GetLockProfileElapsedUs(initStart, prepareStart),
+          " pre_clear_us=", GetLockProfileElapsedUs(prepareStart, prepareEnd),
+          " w=", desc.Width, " h=", desc.Height,
+          " mips=", desc.MipLevels, " format=", desc.Format, " pool=", desc.Pool));
+      }
 
       return D3D_OK;
     }
@@ -974,6 +1216,7 @@ namespace dxvk {
           IDirect3DSurface9* pDestSurface) {
     D3D9DeviceLock lock = LockDevice();
 
+    FlushUpBatch();
     D3D9Surface* src = static_cast<D3D9Surface*>(pRenderTarget);
     D3D9Surface* dst = static_cast<D3D9Surface*>(pDestSurface);
 
@@ -1037,6 +1280,8 @@ namespace dxvk {
     if (unlikely(iSwapChain != 0))
       return D3DERR_INVALIDCALL;
 
+    D3D9DeviceLock lock = LockDevice();
+    FlushUpBatch();
     return m_implicitSwapchain->GetFrontBufferData(pDestSurface);
   }
 
@@ -1365,6 +1610,8 @@ namespace dxvk {
     if (unlikely(rt != nullptr && !(texInfo->Desc()->Usage & D3DUSAGE_RENDERTARGET)))
       return D3DERR_INVALIDCALL;
 
+    FlushUpBatch();
+
     if (RenderTargetIndex == 0) {
       auto rtSize = rt->GetSurfaceExtent();
 
@@ -1470,6 +1717,7 @@ namespace dxvk {
     if (m_state.depthStencil == ds)
       return D3D_OK;
 
+    FlushUpBatch();
     FlushImplicit(FALSE);
     m_flags.set(D3D9DeviceFlag::DirtyFramebuffer);
 
@@ -1569,6 +1817,8 @@ namespace dxvk {
     if (unlikely(m_state.depthStencil == nullptr
             && (Flags & (D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL))))
       return D3DERR_INVALIDCALL;
+
+    FlushUpBatch();
 
     const auto& vp = m_state.viewport;
     const auto& sc = m_state.scissorRect;
@@ -1754,6 +2004,7 @@ namespace dxvk {
 
     const uint32_t idx = GetTransformIndex(TransformState);
 
+    FlushUpBatch();
     m_state.transforms[idx] = m_state.transforms[idx] * ConvertMatrix(pMatrix);
 
     m_flags.set(D3D9DeviceFlag::DirtyFFVertexData);
@@ -1779,6 +2030,7 @@ namespace dxvk {
     if (m_state.viewport == *pViewport)
       return D3D_OK;
 
+    FlushUpBatch();
     m_state.viewport.X = pViewport->X;
     m_state.viewport.Y = pViewport->Y;
     m_state.viewport.Width = pViewport->Width;
@@ -1815,6 +2067,7 @@ namespace dxvk {
     if (unlikely(ShouldRecord()))
       return m_recorder->SetMaterial(pMaterial);
 
+    FlushUpBatch();
     m_state.material = *pMaterial;
     m_flags.set(D3D9DeviceFlag::DirtyFFVertexData);
 
@@ -1845,6 +2098,7 @@ namespace dxvk {
       return D3D_OK;
     }
 
+    FlushUpBatch();
     if (Index >= m_state.lights.size())
       m_state.lights.resize(Index + 1);
 
@@ -1874,6 +2128,7 @@ namespace dxvk {
 
   HRESULT STDMETHODCALLTYPE D3D9DeviceEx::LightEnable(DWORD Index, BOOL Enable) {
     D3D9DeviceLock lock = LockDevice();
+    FlushUpBatch();
 
     if (unlikely(Index >= m_state.lights.size()))
       m_state.lights.resize(Index + 1);
@@ -1933,6 +2188,7 @@ namespace dxvk {
 
     bool dirty = false;
 
+    FlushUpBatch();
     for (uint32_t i = 0; i < 4; i++) {
       dirty |= m_state.clipPlanes[Index].coeff[i] != pPlane[i];
       m_state.clipPlanes[Index].coeff[i] = pPlane[i];
@@ -1982,6 +2238,8 @@ namespace dxvk {
     bool changed = old != Value;
 
     if (likely(changed)) {
+      FlushUpBatch();
+
       const bool oldClipPlaneEnabled = IsClipPlaneEnabled();
 
       const bool oldDepthBiasEnabled = IsDepthBiasEnabled();
@@ -2345,6 +2603,8 @@ namespace dxvk {
       return D3DERR_INVALIDCALL;
     }
 
+    FlushUpBatch();
+
     try {
       const Com<D3D9StateBlock> sb = new D3D9StateBlock(this, stateBlockType);
       *ppSB = sb.ref();
@@ -2364,6 +2624,7 @@ namespace dxvk {
     if (unlikely(ShouldRecord()))
       return D3DERR_INVALIDCALL;
 
+    FlushUpBatch();
     m_recorder = new D3D9StateBlock(this, D3D9StateBlockType::None);
 
     return D3D_OK;
@@ -2378,6 +2639,7 @@ namespace dxvk {
     if (unlikely(ppSB == nullptr || m_recorder == nullptr))
       return D3DERR_INVALIDCALL;
 
+    FlushUpBatch();
     *ppSB = m_recorder.ref();
     m_recorder = nullptr;
 
@@ -2391,6 +2653,7 @@ namespace dxvk {
     if (unlikely(pClipStatus == nullptr))
       return D3DERR_INVALIDCALL;
 
+    FlushUpBatch();
     m_state.clipStatus = *pClipStatus;
 
     return D3D_OK;
@@ -2542,6 +2805,7 @@ namespace dxvk {
     if (m_state.scissorRect == *pRect)
       return D3D_OK;
 
+    FlushUpBatch();
     m_state.scissorRect = *pRect;
 
     m_flags.set(D3D9DeviceFlag::DirtyViewportScissor);
@@ -2571,6 +2835,7 @@ namespace dxvk {
     if (!bSoftware && (m_behaviorFlags & D3DCREATE_SOFTWARE_VERTEXPROCESSING))
       return D3DERR_INVALIDCALL;
 
+    FlushUpBatch();
     m_isSWVP = bSoftware;
 
     return D3D_OK;
@@ -2587,6 +2852,7 @@ namespace dxvk {
   HRESULT STDMETHODCALLTYPE D3D9DeviceEx::SetNPatchMode(float nSegments) {
     D3D9DeviceLock lock = LockDevice();
 
+    FlushUpBatch();
     m_state.nPatchSegments = nSegments;
 
     return D3D_OK;
@@ -2688,38 +2954,225 @@ namespace dxvk {
     if (unlikely(!PrimitiveCount))
       return D3D_OK;
 
-    PrepareDraw(PrimitiveType);
+    // AD: strips and fans are expanded into independent primitives. This
+    // preserves primitive order and winding without connecting separate calls.
+    const bool supportedTopology = PrimitiveType >= D3DPT_POINTLIST
+      && PrimitiveType <= D3DPT_TRIANGLEFAN;
+    const bool canBatch = m_d3d9Options.batchUpDraws
+      && supportedTopology
+      && VertexStreamZeroStride == m_state.vertexDecl->GetSize();
+
+    if (!canBatch)
+      FlushUpBatch();
+
+    // PrepareDraw emits CS commands even for redundant state. Deferring it
+    // until a new batch starts prevents those commands from flushing an
+    // otherwise compatible batch after every application draw. Effective
+    // state setters still flush before changing any rendering state.
+    const bool prepareBatch = !canBatch || m_upBatch.vertexCount == 0;
+    if (prepareBatch)
+      PrepareDraw(PrimitiveType);
 
     auto drawInfo = GenerateDrawInfo(PrimitiveType, PrimitiveCount, 0);
 
     const uint32_t dataSize = GetUPDataSize(drawInfo.vertexCount, VertexStreamZeroStride);
     const uint32_t bufferSize = GetUPBufferSize(drawInfo.vertexCount, VertexStreamZeroStride);
 
-    auto upSlice = AllocTempBuffer<true>(bufferSize);
-    FillUPVertexBuffer(upSlice.mapPtr, pVertexStreamZeroData, dataSize, bufferSize);
+    std::vector<uint8_t> dataCopy(bufferSize, 0);
+    std::memcpy(dataCopy.data(), pVertexStreamZeroData, std::min(dataSize, bufferSize));
 
-    EmitCs([this,
-      cBufferSlice  = std::move(upSlice.slice),
-      cPrimType     = PrimitiveType,
-      cStride       = VertexStreamZeroStride,
-      cVertexCount  = drawInfo.vertexCount
-    ](DxvkContext* ctx) {
-      ApplyPrimitiveType(ctx, cPrimType);
+    if (canBatch) {
+      D3DPRIMITIVETYPE batchType = PrimitiveType;
+      if (PrimitiveType == D3DPT_LINESTRIP)
+        batchType = D3DPT_LINELIST;
+      else if (PrimitiveType == D3DPT_TRIANGLESTRIP
+            || PrimitiveType == D3DPT_TRIANGLEFAN)
+        batchType = D3DPT_TRIANGLELIST;
 
-      // Tests on Windows show that D3D9 does not do non-indexed instanced draws.
+      const uint32_t verticesPerPrimitive = batchType == D3DPT_POINTLIST ? 1u
+        : batchType == D3DPT_LINELIST ? 2u : 3u;
+      const bool fits = PrimitiveCount <= MaxBatchedUpVertices / verticesPerPrimitive
+        && PrimitiveCount * verticesPerPrimitive <= MaxBatchedUpBytes / VertexStreamZeroStride;
 
-      ctx->bindVertexBuffer(0, cBufferSlice, cStride);
-      ctx->draw(
-        cVertexCount, 1,
-        0, 0);
-      ctx->bindVertexBuffer(0, DxvkBufferSlice(), 0);
-    });
+      const uint32_t batchVertexCount = fits
+        ? PrimitiveCount * verticesPerPrimitive : 0;
+      const uint32_t batchBufferSize = fits
+        ? batchVertexCount * VertexStreamZeroStride : 0;
+
+      const bool compatible = m_upBatch.vertexCount != 0
+        && m_upBatch.primitiveType == batchType
+        && m_upBatch.stride == VertexStreamZeroStride;
+      const bool combinedFits = fits
+        && batchVertexCount <= MaxBatchedUpVertices - m_upBatch.vertexCount
+        && batchBufferSize <= MaxBatchedUpBytes - m_upBatch.vertices.size();
+
+      if (m_upBatch.vertexCount != 0 && (!compatible || !combinedFits)) {
+        FlushUpBatch();
+        PrepareDraw(PrimitiveType);
+      }
+
+      if (fits) {
+        if (m_upBatch.vertexCount == 0) {
+          m_upBatch.primitiveType = batchType;
+          m_upBatch.stride = VertexStreamZeroStride;
+          m_upBatch.vertices.reserve(MaxBatchedUpBytes);
+        }
+
+        if (batchType == PrimitiveType) {
+          m_upBatch.vertices.insert(m_upBatch.vertices.end(),
+            dataCopy.begin(), dataCopy.end());
+        } else {
+          const size_t oldSize = m_upBatch.vertices.size();
+          m_upBatch.vertices.resize(oldSize + batchBufferSize, 0);
+          uint8_t* dst = m_upBatch.vertices.data() + oldSize;
+
+          auto CopyVertex = [&](uint32_t dstIndex, uint32_t srcIndex) {
+            std::memcpy(dst + size_t(dstIndex) * VertexStreamZeroStride,
+              dataCopy.data() + size_t(srcIndex) * VertexStreamZeroStride,
+              VertexStreamZeroStride);
+          };
+
+          if (PrimitiveType == D3DPT_LINESTRIP) {
+            for (uint32_t i = 0; i < PrimitiveCount; i++) {
+              CopyVertex(i * 2 + 0, i + 0);
+              CopyVertex(i * 2 + 1, i + 1);
+            }
+          } else if (PrimitiveType == D3DPT_TRIANGLESTRIP) {
+            for (uint32_t i = 0; i < PrimitiveCount; i++) {
+              const bool odd = (i & 1) != 0;
+              CopyVertex(i * 3 + 0, i + (odd ? 1 : 0));
+              CopyVertex(i * 3 + 1, i + (odd ? 0 : 1));
+              CopyVertex(i * 3 + 2, i + 2);
+            }
+          } else {
+            for (uint32_t i = 0; i < PrimitiveCount; i++) {
+              CopyVertex(i * 3 + 0, 0);
+              CopyVertex(i * 3 + 1, i + 1);
+              CopyVertex(i * 3 + 2, i + 2);
+            }
+          }
+        }
+
+        m_upBatch.vertexCount += batchVertexCount;
+        m_upBatch.primitiveCount += PrimitiveCount;
+      } else {
+        FlushUpBatch();
+        PrepareDraw(PrimitiveType);
+      }
+    }
+
+    if (!canBatch || m_upBatch.vertexCount == 0) {
+      DxvkBufferCreateInfo bufferInfo;
+      bufferInfo.size   = bufferSize;
+      bufferInfo.usage  = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
+      bufferInfo.access = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT;
+      bufferInfo.stages = VK_PIPELINE_STAGE_VERTEX_INPUT_BIT;
+
+      D3D9BufferSlice upSlice;
+      upSlice.slice = DxvkBufferSlice(m_dxvkDevice->createBuffer(bufferInfo,
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT));
+
+      const uint32_t upDrawIndex = m_gpuTimestampUpDrawIndex++;
+
+      // Rotate one bounded sample through early, middle, and late UP operations.
+      // Retain one pending sample so query collection remains unchanged.
+      const bool profileGpuTimestamps = m_d3d9Options.profileGpuTimestamps
+        && !m_gpuTimestampPending
+        && (upDrawIndex % 32) == 31;
+
+      if (profileGpuTimestamps)
+        m_gpuTimestampPending = true;
+
+      EmitCs([this,
+        cBufferSlice  = std::move(upSlice.slice),
+        cPrimType     = PrimitiveType,
+        cStride       = VertexStreamZeroStride,
+        cVertexCount  = drawInfo.vertexCount,
+        cData         = std::move(dataCopy),
+        cProfileGpuTimestamps = profileGpuTimestamps,
+        cQueries      = m_gpuTimestampQueries
+      ](DxvkContext* ctx) {
+        ApplyPrimitiveType(ctx, cPrimType);
+
+        // Tests on Windows show that D3D9 does not do non-indexed instanced draws.
+
+        ctx->updateBuffer(cBufferSlice.buffer(), cBufferSlice.offset(), cData.size(), cData.data(),
+          cProfileGpuTimestamps ? cQueries[0] : nullptr,
+          cProfileGpuTimestamps ? cQueries[1] : nullptr);
+        ctx->bindVertexBuffer(0, cBufferSlice, cStride);
+        if (cProfileGpuTimestamps)
+          ctx->writeTimestamp(cQueries[2]);
+        ctx->draw(
+          cVertexCount, 1,
+          0, 0);
+        if (cProfileGpuTimestamps)
+          ctx->writeTimestamp(cQueries[3]);
+        ctx->bindVertexBuffer(0, DxvkBufferSlice(), 0);
+        if (cProfileGpuTimestamps)
+          m_gpuTimestampRecorded = true;
+      });
+    }
 
     m_state.vertexBuffers[0].vertexBuffer = nullptr;
     m_state.vertexBuffers[0].offset       = 0;
     m_state.vertexBuffers[0].stride       = 0;
 
     return D3D_OK;
+  }
+
+
+  void D3D9DeviceEx::FlushUpBatch() {
+    if (m_upBatch.vertexCount == 0)
+      return;
+
+    DxvkBufferCreateInfo bufferInfo;
+    bufferInfo.size   = m_upBatch.vertices.size();
+    bufferInfo.usage  = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
+    bufferInfo.access = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT;
+    bufferInfo.stages = VK_PIPELINE_STAGE_VERTEX_INPUT_BIT;
+
+    D3D9BufferSlice upSlice;
+    upSlice.slice = DxvkBufferSlice(m_dxvkDevice->createBuffer(bufferInfo,
+      VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT));
+
+    const uint32_t upDrawIndex = m_gpuTimestampUpDrawIndex++;
+    const bool profileGpuTimestamps = m_d3d9Options.profileGpuTimestamps
+      && !m_gpuTimestampPending
+      && (upDrawIndex % 32) == 31;
+
+    if (profileGpuTimestamps)
+      m_gpuTimestampPending = true;
+
+    // Set the guard before EmitCs: EmitCs otherwise flushes this batch again.
+    m_emittingUpBatch = true;
+    EmitCs([this,
+      cBufferSlice = std::move(upSlice.slice),
+      cPrimType    = m_upBatch.primitiveType,
+      cStride      = m_upBatch.stride,
+      cVertexCount = m_upBatch.vertexCount,
+      cData        = std::move(m_upBatch.vertices),
+      cProfileGpuTimestamps = profileGpuTimestamps,
+      cQueries     = m_gpuTimestampQueries
+    ](DxvkContext* ctx) {
+      ApplyPrimitiveType(ctx, cPrimType);
+
+      ctx->updateBuffer(cBufferSlice.buffer(), cBufferSlice.offset(), cData.size(), cData.data(),
+        cProfileGpuTimestamps ? cQueries[0] : nullptr,
+        cProfileGpuTimestamps ? cQueries[1] : nullptr);
+      ctx->bindVertexBuffer(0, cBufferSlice, cStride);
+      if (cProfileGpuTimestamps)
+        ctx->writeTimestamp(cQueries[2]);
+      ctx->draw(cVertexCount, 1, 0, 0);
+      if (cProfileGpuTimestamps)
+        ctx->writeTimestamp(cQueries[3]);
+      ctx->bindVertexBuffer(0, DxvkBufferSlice(), 0);
+      if (cProfileGpuTimestamps)
+        m_gpuTimestampRecorded = true;
+    });
+    m_emittingUpBatch = false;
+
+    m_upBatch.vertexCount = 0;
+    m_upBatch.primitiveCount = 0;
   }
 
 
@@ -2952,6 +3405,7 @@ namespace dxvk {
     if (decl == m_state.vertexDecl.ptr())
       return D3D_OK;
 
+    FlushUpBatch();
     bool dirtyFFShader = decl == nullptr || m_state.vertexDecl == nullptr;
     if (!dirtyFFShader)
       dirtyFFShader |= decl->GetFlags()        != m_state.vertexDecl->GetFlags()
@@ -3071,6 +3525,7 @@ namespace dxvk {
     if (shader == m_state.vertexShader.ptr())
       return D3D_OK;
 
+    FlushUpBatch();
     auto* oldShader = GetCommonShader(m_state.vertexShader);
     auto* newShader = GetCommonShader(shader);
 
@@ -3232,7 +3687,8 @@ namespace dxvk {
         Stride);
 
     auto& vbo = m_state.vertexBuffers[StreamNumber];
-    bool needsUpdate = vbo.vertexBuffer != buffer;
+    bool needsUpdate = vbo.vertexBuffer != buffer
+      || (StreamNumber == 0 && vbo.offset != 0);
 
     if (needsUpdate)
       vbo.vertexBuffer = buffer;
@@ -3250,8 +3706,10 @@ namespace dxvk {
       vbo.offset = 0;
     }
 
-    if (needsUpdate)
+    if (needsUpdate) {
+      FlushUpBatch();
       BindVertexBuffer(StreamNumber, buffer, OffsetInBytes, Stride);
+    }
 
     return D3D_OK;
   }
@@ -3312,6 +3770,7 @@ namespace dxvk {
     if (m_state.streamFreq[StreamNumber] == Setting)
       return D3D_OK;
 
+    FlushUpBatch();
     m_state.streamFreq[StreamNumber] = Setting;
 
     if (instanced)
@@ -3351,6 +3810,7 @@ namespace dxvk {
     if (buffer == m_state.indices.ptr())
       return D3D_OK;
 
+    FlushUpBatch();
     m_state.indices = buffer;
 
     if (buffer != nullptr)
@@ -3422,6 +3882,7 @@ namespace dxvk {
     if (shader == m_state.pixelShader.ptr())
       return D3D_OK;
 
+    FlushUpBatch();
     auto* oldShader = GetCommonShader(m_state.pixelShader);
     auto* newShader = GetCommonShader(shader);
 
@@ -3570,7 +4031,8 @@ namespace dxvk {
   HRESULT STDMETHODCALLTYPE D3D9DeviceEx::DrawRectPatch(
           UINT               Handle,
     const float*             pNumSegs,
-    const D3DRECTPATCH_INFO* pRectPatchInfo) {
+      const D3DRECTPATCH_INFO* pRectPatchInfo) {
+    FlushUpBatch();
     static bool s_errorShown = false;
 
     if (!std::exchange(s_errorShown, true))
@@ -3581,9 +4043,10 @@ namespace dxvk {
 
 
   HRESULT STDMETHODCALLTYPE D3D9DeviceEx::DrawTriPatch(
-          UINT              Handle,
-    const float*            pNumSegs,
-    const D3DTRIPATCH_INFO* pTriPatchInfo) {
+          UINT               Handle,
+    const float*             pNumSegs,
+      const D3DTRIPATCH_INFO* pTriPatchInfo) {
+    FlushUpBatch();
     static bool s_errorShown = false;
 
     if (!std::exchange(s_errorShown, true))
@@ -3742,6 +4205,9 @@ namespace dxvk {
           HWND hDestWindowOverride,
     const RGNDATA* pDirtyRegion,
           DWORD dwFlags) {
+    D3D9DeviceLock lock = LockDevice();
+    FlushUpBatch();
+
     D3D9_SOFTWARE_CURSOR* pSoftwareCursor = m_cursor.GetSoftwareCursor();
 
     if (pSoftwareCursor->Bitmap != nullptr && m_cursor.IsCursorVisible()) {
@@ -3822,12 +4288,29 @@ namespace dxvk {
       SetRenderState(D3DRS_ALPHABLENDENABLE, alphaBlend);
     }
 
-    return m_implicitSwapchain->Present(
+    HRESULT hrPresent = m_implicitSwapchain->Present(
       pSourceRect,
       pDestRect,
       hDestWindowOverride,
       pDirtyRegion,
       dwFlags);
+
+    // Diagnostic-only scheduling experiment: drain all work already submitted
+    // by Present, then measure any residual drain at the next application Lock.
+    if (m_d3d9Options.profileDeviceIdleAfterPresent) {
+      auto queueStart = std::chrono::high_resolution_clock::now();
+      Flush();
+      SynchronizeCsThread(DxvkCsThread::SynchronizeAll);
+      auto gpuStart = std::chrono::high_resolution_clock::now();
+      m_dxvkDevice->waitForIdle();
+      uint64_t elapsedUs = GetLockProfileElapsedUs(gpuStart);
+      s_lockProfile.times[8].fetch_add(elapsedUs, std::memory_order_relaxed);
+      s_lockProfile.counts[8].fetch_add(1, std::memory_order_relaxed);
+      s_lockProfile.times[9].fetch_add(GetLockProfileElapsedUs(queueStart), std::memory_order_relaxed);
+      s_lockProfile.counts[9].fetch_add(1, std::memory_order_relaxed);
+    }
+
+    return hrPresent;
   }
 
 
@@ -4004,6 +4487,7 @@ namespace dxvk {
           D3DDISPLAYMODEEX*      pFullscreenDisplayMode) {
     D3D9DeviceLock lock = LockDevice();
 
+    FlushUpBatch();
     HRESULT hr = ResetSwapChain(pPresentationParameters, pFullscreenDisplayMode);
     if (FAILED(hr))
       return hr;
@@ -4071,6 +4555,7 @@ namespace dxvk {
     if (state[StateSampler][Type] == Value)
       return D3D_OK;
 
+    FlushUpBatch();
     if (unlikely(Type == D3DSAMP_ADDRESSU || Type == D3DSAMP_ADDRESSV)) {
       m_flags.set(D3D9DeviceFlag::DirtyFFPixelShader);
     }
@@ -4133,6 +4618,7 @@ namespace dxvk {
     if (m_state.textures[StateSampler] == pTexture)
       return D3D_OK;
 
+    FlushUpBatch();
     auto oldTexture = GetCommonTexture(m_state.textures[StateSampler]);
     auto newTexture = GetCommonTexture(pTexture);
 
@@ -4208,7 +4694,12 @@ namespace dxvk {
     if (unlikely(ShouldRecord()))
       return m_recorder->SetStateTransform(idx, pMatrix);
 
-    m_state.transforms[idx] = ConvertMatrix(pMatrix);
+    const Matrix4 matrix = ConvertMatrix(pMatrix);
+    if (m_state.transforms[idx] == matrix)
+      return D3D_OK;
+
+    FlushUpBatch();
+    m_state.transforms[idx] = matrix;
 
     m_flags.set(D3D9DeviceFlag::DirtyFFVertexData);
 
@@ -4235,6 +4726,7 @@ namespace dxvk {
       return m_recorder->SetStateTextureStageState(Stage, Type, Value);
 
     if (likely(m_state.textureStages[Stage][Type] != Value)) {
+      FlushUpBatch();
       m_state.textureStages[Stage][Type] = Value;
 
       switch (Type) {
@@ -4451,6 +4943,41 @@ namespace dxvk {
   }
 
 
+  void D3D9DeviceEx::PrepareManagedTexture(
+        D3D9CommonTexture* pResource) {
+    if (env::getEnvVar("DXVK_MANAGED_PRECLEAR") != "1"
+     || !pResource->IsManaged())
+      return;
+
+    D3D9DeviceLock lock = LockDevice();
+    const auto prepareStart = std::chrono::high_resolution_clock::now();
+    uint64_t createUs = 0;
+    uint64_t clearUs = 0;
+
+    for (uint32_t subresource = 0; subresource < pResource->CountSubresources(); subresource++) {
+      const auto createStart = std::chrono::high_resolution_clock::now();
+      const bool alloced = pResource->CreateBufferSubresource(subresource);
+      createUs += GetLockProfileElapsedUs(createStart);
+
+      if (!alloced)
+        continue;
+
+      const auto clearStart = std::chrono::high_resolution_clock::now();
+      const DxvkBufferSliceHandle slice = pResource->GetMappedSlice(subresource);
+      std::memset(slice.mapPtr, 0, slice.length);
+      clearUs += GetLockProfileElapsedUs(clearStart);
+    }
+
+    static std::atomic<uint32_t> records = 0;
+    if (records.fetch_add(1, std::memory_order_relaxed) < 256) {
+      Logger::warn(str::format("AH pre_clear total_us=", GetLockProfileElapsedUs(prepareStart),
+        " create_us=", createUs, " clear_us=", clearUs,
+        " w=", pResource->Desc()->Width, " h=", pResource->Desc()->Height,
+        " mips=", pResource->Desc()->MipLevels));
+    }
+  }
+
+
   D3D9_VK_FORMAT_MAPPING D3D9DeviceEx::LookupFormat(
     D3D9Format            Format) const {
     return m_adapter->GetFormatMapping(Format);
@@ -4466,7 +4993,10 @@ namespace dxvk {
   bool D3D9DeviceEx::WaitForResource(
   const Rc<DxvkResource>&                 Resource,
         uint64_t                          SequenceNumber,
-        DWORD                             MapFlags) {
+        DWORD                             MapFlags,
+        bool                              ProfileImageLock) {
+    D3D9ManagedLockProfile* managedProfile = s_activeManagedLock;
+    const auto managedWaitStart = std::chrono::high_resolution_clock::now();
     // Wait for the any pending D3D9 command to be executed
     // on the CS thread so that we can determine whether the
     // resource is currently in use or not.
@@ -4476,8 +5006,14 @@ namespace dxvk {
       ? DxvkAccess::Write
       : DxvkAccess::Read;
 
-    if (!Resource->isInUse(access))
+    if (!Resource->isInUse(access)) {
+      auto start = std::chrono::high_resolution_clock::now();
       SynchronizeCsThread(SequenceNumber);
+      if (ProfileImageLock)
+        AddD3D9LockProfileTime(2, start);
+      if (managedProfile)
+        managedProfile->waitCsUs += GetLockProfileElapsedUs(start);
+    }
 
     if (Resource->isInUse(access)) {
       if (MapFlags & D3DLOCK_DONOTWAIT) {
@@ -4490,12 +5026,35 @@ namespace dxvk {
       else {
         // Make sure pending commands using the resource get
         // executed on the the GPU if we have to wait for it
+        auto flushStart = std::chrono::high_resolution_clock::now();
         Flush();
-        SynchronizeCsThread(SequenceNumber);
+        if (ProfileImageLock)
+          AddD3D9LockProfileTime(3, flushStart);
+        if (managedProfile)
+          managedProfile->waitFlushUs += GetLockProfileElapsedUs(flushStart);
 
+        auto csStart = std::chrono::high_resolution_clock::now();
+        SynchronizeCsThread(SequenceNumber);
+        if (ProfileImageLock)
+          AddD3D9LockProfileTime(2, csStart);
+        if (managedProfile)
+          managedProfile->waitCsUs += GetLockProfileElapsedUs(csStart);
+
+        auto gpuStart = std::chrono::high_resolution_clock::now();
         m_dxvkDevice->waitForResource(Resource, access);
+        if (managedProfile)
+          managedProfile->waitGpuUs += GetLockProfileElapsedUs(gpuStart);
+        if (ProfileImageLock) {
+          bool splitWait = m_d3d9Options.profileQueueBeforeReadback
+                        || m_d3d9Options.profileDeviceIdleBeforeReadback;
+          uint32_t stage = splitWait ? 7 : 4;
+          AddD3D9LockProfileTime(stage, gpuStart);
+        }
       }
     }
+
+    if (managedProfile)
+      managedProfile->waitUs += GetLockProfileElapsedUs(managedWaitStart);
 
     return true;
   }
@@ -4534,7 +5093,50 @@ namespace dxvk {
             D3DLOCKED_BOX*          pLockedBox,
       const D3DBOX*                 pBox,
             DWORD                   Flags) {
+    static uint32_t s_numericDiscardLogCount = 0;
+    if ((Flags & 8192u) != 0 && s_numericDiscardLogCount++ < 128) {
+      const std::string path = env::getEnvVar("DXVK_FRAMETIME_LOG");
+      if (!path.empty()) {
+        std::string tracePath = path + ".discard.log";
+        std::ofstream trace(tracePath.c_str(), std::ios::app);
+        trace << "entry flags=" << Flags << " subresource="
+              << pResource->CalcSubresource(Face, MipLevel) << "\n";
+      }
+    }
+    const bool profileUploadLock = env::getEnvVar("DXVK_LOG_UPLOAD_STAGES") == "1";
+    const bool profileReadOnlyAction = ProfileD3D9Actions()
+      && (Flags & D3DLOCK_READONLY) != 0;
+    const uint64_t readOnlyStartUs = std::chrono::duration_cast<std::chrono::microseconds>(
+      std::chrono::system_clock::now().time_since_epoch()).count();
+    D3D9ManagedLockScope managedLock(profileUploadLock, *pResource->Desc(),
+      pResource->CalcSubresource(Face, MipLevel), Flags);
+    static uint32_t s_uploadLockLogCount = 0;
+    const bool logUploadLock = profileUploadLock && (Flags & D3DLOCK_DISCARD) != 0
+      && s_uploadLockLogCount < 256;
+    if (logUploadLock)
+      s_uploadLockLogCount++;
+    static uint32_t s_uploadEntryLogCount = 0;
+    if (env::getEnvVar("DXVK_LOG_UPLOAD_STAGES") == "1"
+     && s_uploadEntryLogCount++ < 512)
+      Logger::warn(str::format("AE LockImage entry flags=", Flags,
+        " subresource=", pResource->CalcSubresource(Face, MipLevel),
+        " format=", uint32_t(pResource->Desc()->Format)));
+    auto uploadLockStart = std::chrono::high_resolution_clock::now();
     D3D9DeviceLock lock = LockDevice();
+    const uint64_t uploadDeviceLockUs = std::chrono::duration_cast<std::chrono::microseconds>(
+      std::chrono::high_resolution_clock::now() - uploadLockStart).count();
+    uploadLockStart = std::chrono::high_resolution_clock::now();
+    FlushUpBatch();
+    const uint64_t uploadFlushUs = std::chrono::duration_cast<std::chrono::microseconds>(
+      std::chrono::high_resolution_clock::now() - uploadLockStart).count();
+    D3D9LockProfileScope lockProfile((Flags & D3DLOCK_READONLY) != 0);
+    if (profileReadOnlyAction) {
+      Logger::warn(str::format("AU readonly_pre ts_us=", readOnlyStartUs,
+        " device_lock_us=", uploadDeviceLockUs, " up_flush_us=", uploadFlushUs,
+        " pending_submissions=", m_dxvkDevice->pendingSubmissions(),
+        " w=", pResource->Desc()->Width, " h=", pResource->Desc()->Height,
+        " pool=", pResource->Desc()->Pool));
+    }
 
     UINT Subresource = pResource->CalcSubresource(Face, MipLevel);
 
@@ -4554,7 +5156,24 @@ namespace dxvk {
     if (unlikely((Flags & (D3DLOCK_DISCARD | D3DLOCK_NOOVERWRITE)) == (D3DLOCK_DISCARD | D3DLOCK_NOOVERWRITE)))
       Flags &= ~D3DLOCK_DISCARD;
 
+    auto allocStart = std::chrono::high_resolution_clock::now();
     bool alloced = pResource->CreateBufferSubresource(Subresource);
+    const uint64_t uploadCreateUs = std::chrono::duration_cast<std::chrono::microseconds>(
+      std::chrono::high_resolution_clock::now() - allocStart).count();
+    auto& managedProfile = managedLock.Profile();
+    managedProfile.deviceLockUs = uploadDeviceLockUs;
+    managedProfile.upFlushUs = uploadFlushUs;
+    managedProfile.createUs = uploadCreateUs;
+    managedProfile.alloced = alloced;
+    if ((Flags & 8192u) != 0 && s_numericDiscardLogCount <= 128) {
+      const std::string path = env::getEnvVar("DXVK_FRAMETIME_LOG");
+      if (!path.empty()) {
+        std::ofstream trace((path + ".discard.log").c_str(), std::ios::app);
+        trace << "create_us=" << uploadCreateUs << " alloced=" << alloced
+              << " pool=" << uint32_t(desc.Pool) << " subresource=" << Subresource << "\n";
+      }
+    }
+    AddD3D9LockProfileTime(0, allocStart, alloced ? 1 : 0);
 
     const Rc<DxvkBuffer> mappedBuffer = pResource->GetBuffer(Subresource);
 
@@ -4610,21 +5229,93 @@ namespace dxvk {
     // We are also always dirty if we are a render target,
     // a depth stencil, or auto generate mipmaps.
     bool needsReadback = pResource->NeedsReachback(Subresource) || renderable;
+    managedProfile.needsReadback = needsReadback;
     pResource->SetNeedsReadback(Subresource, false);
+
+    // Diagnostic-only scheduling experiment: complete work submitted before
+    // this readback, then measure the copy's own resource wait separately.
+    // The application still receives pixels only after the copy completes.
+    if (readOnly && needsReadback
+     && (m_d3d9Options.profileQueueBeforeReadback
+      || m_d3d9Options.profileDeviceIdleBeforeReadback)) {
+      auto queueStart = std::chrono::high_resolution_clock::now();
+      Flush();
+      SynchronizeCsThread(DxvkCsThread::SynchronizeAll);
+      AddD3D9LockProfileTime(2, queueStart);
+
+      auto gpuStart = std::chrono::high_resolution_clock::now();
+      if (m_d3d9Options.profileDeviceIdleBeforeReadback)
+        m_dxvkDevice->waitForIdle();
+      else
+        m_dxvkDevice->waitForResource(mappedBuffer, DxvkAccess::Write);
+      AddD3D9LockProfileTime(6, gpuStart);
+
+      if (m_gpuTimestampPending && m_gpuTimestampRecorded) {
+        std::array<DxvkQueryData, 4> queryData = { };
+        DxvkGpuQueryStatus status = DxvkGpuQueryStatus::Available;
+
+        for (uint32_t i = 0; i < queryData.size() && status == DxvkGpuQueryStatus::Available; i++)
+          status = m_gpuTimestampQueries[i]->getData(queryData[i]);
+
+        if (status == DxvkGpuQueryStatus::Available) {
+          const float period = m_dxvkDevice->adapter()->deviceProperties().limits.timestampPeriod;
+
+          if (queryData[0].timestamp.time <= queryData[1].timestamp.time
+           && queryData[2].timestamp.time <= queryData[3].timestamp.time) {
+            const uint64_t updateUs = uint64_t(
+              (queryData[1].timestamp.time - queryData[0].timestamp.time) * period / 1000.0f);
+            const uint64_t drawUs = uint64_t(
+              (queryData[3].timestamp.time - queryData[2].timestamp.time) * period / 1000.0f);
+            s_gpuTimestampProfile[0].fetch_add(updateUs, std::memory_order_relaxed);
+            s_gpuTimestampProfile[1].fetch_add(drawUs, std::memory_order_relaxed);
+            s_gpuTimestampProfile[2].fetch_add(1, std::memory_order_relaxed);
+          } else {
+            s_gpuTimestampProfile[3].fetch_add(1, std::memory_order_relaxed);
+          }
+        } else {
+          s_gpuTimestampProfile[3].fetch_add(1, std::memory_order_relaxed);
+        }
+
+        m_gpuTimestampPending = false;
+        m_gpuTimestampRecorded = false;
+      }
+    }
 
     DxvkBufferSliceHandle physSlice;
 
     if (Flags & D3DLOCK_DISCARD) {
+      if (s_numericDiscardLogCount <= 128) {
+        const std::string path = env::getEnvVar("DXVK_FRAMETIME_LOG");
+        if (!path.empty()) {
+          std::ofstream trace((path + ".discard.log").c_str(), std::ios::app);
+          trace << "branch subresource=" << Subresource << "\n";
+        }
+      }
       // We do not have to preserve the contents of the
       // buffer if the entire image gets discarded.
+      uploadLockStart = std::chrono::high_resolution_clock::now();
       physSlice = pResource->DiscardMapSlice(Subresource);
+      const uint64_t uploadSliceUs = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::high_resolution_clock::now() - uploadLockStart).count();
 
+      uploadLockStart = std::chrono::high_resolution_clock::now();
       EmitCs([
         cImageBuffer = std::move(mappedBuffer),
         cBufferSlice = physSlice
       ] (DxvkContext* ctx) {
         ctx->invalidateBuffer(cImageBuffer, cBufferSlice);
       });
+      if (logUploadLock) {
+        const std::string message = str::format("AE LockImage device_lock_us=", uploadDeviceLockUs,
+          " flush_us=", uploadFlushUs, " create_us=", uploadCreateUs,
+          " slice_us=", uploadSliceUs,
+          " emit_us=", std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::high_resolution_clock::now() - uploadLockStart).count(),
+          " subresource=", Subresource, " alloced=", alloced,
+          " pool=", uint32_t(desc.Pool), " usage=", desc.Usage, "\n");
+        std::fputs(message.c_str(), stderr);
+        std::fflush(stderr);
+      }
     } else {
       physSlice = pResource->GetMappedSlice(Subresource);
 
@@ -4637,10 +5328,17 @@ namespace dxvk {
         && (usesStagingBuffer || readOnly);
 
       if (alloced && !needsReadback) {
+        managedProfile.threadId = GetCurrentThreadId();
+        const auto clearStart = std::chrono::high_resolution_clock::now();
+        const uint64_t threadStart = GetLockProfileThreadUs();
         std::memset(physSlice.mapPtr, 0, physSlice.length);
+        managedProfile.clearUs = GetLockProfileElapsedUs(clearStart);
+        managedProfile.clearThreadUs = GetLockProfileThreadUs() - threadStart;
+        managedProfile.clearBytes = physSlice.length;
       }
       else if (!skipWait) {
         if (unlikely(needsReadback) && pResource->GetImage() != nullptr) {
+          auto copyStart = std::chrono::high_resolution_clock::now();
           Rc<DxvkImage> resourceImage = pResource->GetImage();
 
           Rc<DxvkImage> mappedImage = resourceImage->info().sampleCount != 1
@@ -4685,13 +5383,24 @@ namespace dxvk {
 
           VkFormat packedFormat = GetPackedDepthStencilFormat(desc.Format);
 
+          const bool profileReadbackGpu = readOnly && needsReadback
+            && m_d3d9Options.profileGpuTimestamps
+            && m_readbackTimestampQueries[0] != nullptr
+            && m_readbackTimestampQueries[1] != nullptr
+            && ProfileD3D9Actions();
+
           EmitCs([
             cImageBuffer  = mappedBuffer,
             cImage        = std::move(mappedImage),
             cSubresources = subresourceLayers,
             cLevelExtent  = levelExtent,
-            cPackedFormat = packedFormat
+            cPackedFormat = packedFormat,
+            cProfileReadbackGpu = profileReadbackGpu,
+            cReadbackQueries = m_readbackTimestampQueries
           ] (DxvkContext* ctx) {
+            if (cProfileReadbackGpu)
+              ctx->writeTimestamp(cReadbackQueries[0]);
+
             if (cSubresources.aspectMask != (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) {
               ctx->copyImageToBuffer(cImageBuffer, 0, 4, 0,
                 cImage, cSubresources, VkOffset3D { 0, 0, 0 },
@@ -4708,14 +5417,88 @@ namespace dxvk {
                 VkExtent2D { cLevelExtent.width, cLevelExtent.height },
                 cPackedFormat);
             }
+
+            if (cProfileReadbackGpu)
+              ctx->writeTimestamp(cReadbackQueries[1]);
           });
           TrackTextureMappingBufferSequenceNumber(pResource, Subresource);
-        } else if (!(Flags & D3DLOCK_DONOTWAIT) && !WaitForResource(mappedBuffer, pResource->GetMappingBufferSequenceNumber(Subresource), D3DLOCK_DONOTWAIT)) {
+
+          // Do not make the required readback synchronization include a later
+          // Blt/Present that was recorded after this copy. GPU ordering and
+          // the existing resource wait are unchanged.
+          if (m_d3d9Options.isolateReadbackChunks
+           && m_d3dCompatibility.test(D3DCompatibility::D3D7))
+            FlushCsChunk();
+
+          AddD3D9LockProfileTime(1, copyStart);
+          managedProfile.readbackRecordUs = GetLockProfileElapsedUs(copyStart);
+
+          static std::atomic<uint32_t> readbackRecords = 0;
+          if (profileUploadLock
+           && readbackRecords.fetch_add(1, std::memory_order_relaxed) < 64) {
+            Logger::warn(str::format("AP readback imported=", mappedBuffer->info().importHostMemory,
+              " subresource=", Subresource, " record_us=", managedProfile.readbackRecordUs,
+              " w=", desc.Width, " h=", desc.Height, " mip=", MipLevel));
+          }
+        } else if (!(Flags & D3DLOCK_DONOTWAIT) && !WaitForResource(mappedBuffer, pResource->GetMappingBufferSequenceNumber(Subresource), D3DLOCK_DONOTWAIT, true)) {
           pResource->EnableStagingBufferUploads(Subresource);
         }
 
-        if (!WaitForResource(mappedBuffer, pResource->GetMappingBufferSequenceNumber(Subresource), Flags))
+        if (!WaitForResource(mappedBuffer, pResource->GetMappingBufferSequenceNumber(Subresource), Flags, true))
           return D3DERR_WASSTILLDRAWING;
+
+        if (profileReadOnlyAction && needsReadback
+         && m_d3d9Options.profileGpuTimestamps
+         && m_readbackTimestampQueries[0] != nullptr
+         && m_readbackTimestampQueries[1] != nullptr) {
+          std::array<DxvkQueryData, 2> queryData = { };
+          DxvkGpuQueryStatus status = DxvkGpuQueryStatus::Available;
+
+          for (uint32_t i = 0; i < queryData.size() && status == DxvkGpuQueryStatus::Available; i++)
+            status = m_readbackTimestampQueries[i]->getData(queryData[i]);
+
+          if (status == DxvkGpuQueryStatus::Available) {
+            const float period = m_dxvkDevice->adapter()->deviceProperties().limits.timestampPeriod;
+            const uint64_t startTimestamp = queryData[0].timestamp.time;
+            const uint64_t endTimestamp = queryData[1].timestamp.time;
+
+            if (m_frameStartTimestampPending) {
+              DxvkQueryData frameStartData = { };
+              const DxvkGpuQueryStatus frameStatus = m_frameStartTimestampQuery->getData(frameStartData);
+              if (frameStatus == DxvkGpuQueryStatus::Available) {
+                const uint64_t frameStart = frameStartData.timestamp.time;
+                if (frameStart <= startTimestamp) {
+                  Logger::warn(str::format("BB frame_gpu ts_us=", readOnlyStartUs,
+                    " frame_us=", uint64_t((startTimestamp - frameStart) * period / 1000.0f),
+                    " copy_us=", endTimestamp >= startTimestamp
+                      ? uint64_t((endTimestamp - startTimestamp) * period / 1000.0f) : 0));
+                } else {
+                  Logger::warn(str::format("BB frame_gpu ts_us=", readOnlyStartUs,
+                    " invalid_frame_order=1", " start=", frameStart,
+                    " copy_start=", startTimestamp));
+                }
+              } else {
+                Logger::warn(str::format("BB frame_gpu ts_us=", readOnlyStartUs,
+                  " frame_pending=1", " status=", uint32_t(frameStatus)));
+              }
+              m_frameStartTimestampPending = false;
+            }
+
+            if (startTimestamp <= endTimestamp) {
+              const uint64_t copyUs = uint64_t(
+                (endTimestamp - startTimestamp) * period / 1000.0f);
+              Logger::warn(str::format("AY readback_gpu ts_us=", readOnlyStartUs,
+                " copy_us=", copyUs, " w=", desc.Width, " h=", desc.Height,
+                " subresource=", Subresource));
+            } else {
+              Logger::warn(str::format("AY readback_gpu ts_us=", readOnlyStartUs,
+                " invalid_order=1", " start=", startTimestamp, " end=", endTimestamp));
+            }
+          } else {
+            Logger::warn(str::format("AY readback_gpu ts_us=", readOnlyStartUs,
+              " pending=1", " status=", uint32_t(status)));
+          }
+        }
       }
     }
 
@@ -4808,10 +5591,13 @@ namespace dxvk {
     }
 
     // Toss our staging buffer if we're not dynamic
-    // and we aren't managed (for sysmem copy.)
+    // and we aren't managed (for sysmem copy). A read-only lock never changes
+    // the mapped contents, so keep the buffer for the next readback instead of
+    // destroying and reallocating it on every application Lock/LockRect cycle.
     bool shouldToss  = pResource->GetMapMode() == D3D9_COMMON_TEXTURE_MAP_MODE_BACKED;
          shouldToss &= !pResource->IsDynamic();
          shouldToss &= !pResource->IsManaged() || m_d3d9Options.evictManagedOnUnlock;
+         shouldToss &= !pResource->GetReadOnlyLocked(Subresource);
 
     if (shouldToss) {
       pResource->DestroyBufferSubresource(Subresource);
@@ -5010,6 +5796,7 @@ namespace dxvk {
           void**                  ppbData,
           DWORD                   Flags) {
     D3D9DeviceLock lock = LockDevice();
+    FlushUpBatch();
 
     if (unlikely(ppbData == nullptr))
       return D3DERR_INVALIDCALL;
@@ -5204,6 +5991,12 @@ namespace dxvk {
 
       uint32_t delay = MinFlushIntervalUs
                      + IncFlushIntervalUs * pending;
+
+      // Optional D3D7 experiment: dispatch at existing EndScene/RT boundaries
+      // without bypassing the queue or changing any draw/readback ordering.
+      if (m_d3d9Options.earlyImplicitFlush
+       && m_d3dCompatibility.test(D3DCompatibility::D3D7))
+        delay = 0;
 
       // Prevent flushing too often in short intervals.
       if (now - m_lastFlush >= std::chrono::microseconds(delay))
@@ -5650,6 +6443,7 @@ namespace dxvk {
   void D3D9DeviceEx::Flush() {
     D3D9DeviceLock lock = LockDevice();
 
+    FlushUpBatch();
     m_initializer->Flush();
     m_converter->Flush();
 
@@ -6507,6 +7301,7 @@ namespace dxvk {
 
   void D3D9DeviceEx::MarkTextureBindingDirty(IDirect3DBaseTexture9* texture) {
     D3D9DeviceLock lock = LockDevice();
+    FlushUpBatch();
 
     for (uint32_t i : bit::BitMask(m_activeTextures)) {
       if (m_state.textures[i] == texture)
@@ -6534,6 +7329,17 @@ namespace dxvk {
 
 
   void D3D9DeviceEx::PrepareDraw(D3DPRIMITIVETYPE PrimitiveType) {
+    if (m_d3d9Options.profileGpuTimestamps
+     && m_d3dCompatibility.test(D3DCompatibility::D3D7)
+     && ProfileD3D9Actions()
+     && !m_frameStartTimestampPending
+     && m_frameStartTimestampQuery != nullptr) {
+      m_frameStartTimestampPending = true;
+      EmitCs([cQuery = m_frameStartTimestampQuery] (DxvkContext* ctx) {
+        ctx->writeTimestamp(cQuery);
+      });
+    }
+
     if (unlikely(m_activeHazardsRT != 0)) {
       EmitCs([](DxvkContext* ctx) {
         ctx->emitRenderTargetReadbackBarrier();
@@ -6909,6 +7715,7 @@ namespace dxvk {
 
 
   void D3D9DeviceEx::SetVertexBoolBitfield(uint32_t idx, uint32_t mask, uint32_t bits) {
+    FlushUpBatch();
     m_state.vsConsts.bConsts[idx] &= ~mask;
     m_state.vsConsts.bConsts[idx] |= bits & mask;
 
@@ -6917,6 +7724,7 @@ namespace dxvk {
 
 
   void D3D9DeviceEx::SetPixelBoolBitfield(uint32_t idx, uint32_t mask, uint32_t bits) {
+    FlushUpBatch();
     m_state.psConsts.bConsts[idx] &= ~mask;
     m_state.psConsts.bConsts[idx] |= bits & mask;
 
@@ -6977,6 +7785,7 @@ namespace dxvk {
         pConstantData,
         Count);
 
+    FlushUpBatch();
     if constexpr (ProgramType == DxsoProgramType::VertexShader) {
       if constexpr (ConstantType == D3D9ConstantType::Float) {
         m_vsFloatConstsCount = std::max(m_vsFloatConstsCount, StartRegister + Count);
@@ -7540,6 +8349,8 @@ namespace dxvk {
 
 
   HRESULT D3D9DeviceEx::ResetState(D3DPRESENT_PARAMETERS* pPresentationParameters) {
+    FlushUpBatch();
+
     if (!pPresentationParameters->EnableAutoDepthStencil)
       SetDepthStencilSurface(nullptr);
 
@@ -7793,6 +8604,7 @@ namespace dxvk {
 
 
   HRESULT D3D9DeviceEx::ResetSwapChain(D3DPRESENT_PARAMETERS* pPresentationParameters, D3DDISPLAYMODEEX* pFullscreenDisplayMode) {
+    FlushUpBatch();
     D3D9Format backBufferFmt = EnumerateFormat(pPresentationParameters->BackBufferFormat);
 
     Logger::info(str::format(

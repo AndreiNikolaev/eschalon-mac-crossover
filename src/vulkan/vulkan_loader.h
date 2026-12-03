@@ -211,6 +211,7 @@ namespace dxvk::vk {
     VULKAN_FN(vkCreateQueryPool);
     VULKAN_FN(vkDestroyQueryPool);
     VULKAN_FN(vkGetQueryPoolResults);
+    VULKAN_FN(vkGetMemoryHostPointerPropertiesEXT);
     VULKAN_FN(vkCreateBuffer);
     VULKAN_FN(vkDestroyBuffer);
     VULKAN_FN(vkCreateBufferView);

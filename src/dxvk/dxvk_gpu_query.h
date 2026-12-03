@@ -328,6 +328,8 @@ namespace dxvk {
    */
   class DxvkGpuQueryManager {
 
+    friend class DxvkContext;
+
   public:
 
     DxvkGpuQueryManager(DxvkGpuQueryPool& pool);

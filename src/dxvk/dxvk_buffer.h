@@ -30,6 +30,9 @@ namespace dxvk {
     
     /// Allowed access patterns
     VkAccessFlags access;
+
+    /// Opt-in managed texture host-memory import marker.
+    bool importHostMemory = false;
   };
   
   
@@ -282,6 +285,11 @@ namespace dxvk {
     
   private:
 
+    struct ImportedBuffer {
+      VkBuffer buffer;
+      void*    hostPointer;
+    };
+
     DxvkDevice*             m_device;
     DxvkBufferCreateInfo    m_info;
     DxvkMemoryAllocator*    m_memAlloc;
@@ -302,6 +310,8 @@ namespace dxvk {
 
     std::vector<DxvkBufferHandle>       m_buffers;
     std::vector<DxvkBufferSliceHandle>  m_freeSlices;
+    void*                               m_importedHostPointer = nullptr;
+    std::vector<ImportedBuffer>         m_importedBuffers;
 
     alignas(CACHE_LINE_SIZE)
     sync::Spinlock                      m_swapMutex;
@@ -318,7 +328,7 @@ namespace dxvk {
 
     DxvkBufferHandle allocBuffer(
             VkDeviceSize          sliceCount,
-            bool                  clear) const;
+            bool                  clear);
 
     VkDeviceSize computeSliceAlignment() const;
     

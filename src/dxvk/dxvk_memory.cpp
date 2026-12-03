@@ -4,6 +4,9 @@
 #include "dxvk_device.h"
 #include "dxvk_memory.h"
 
+#include <atomic>
+#include <chrono>
+
 namespace dxvk {
 
   DxvkMemory::DxvkMemory() { }
@@ -122,6 +125,66 @@ namespace dxvk {
 
   bool DxvkMemoryAllocator::zeroMappedMemory() const {
     return m_device->config().zeroMappedMemory;
+  }
+
+
+  bool DxvkMemoryAllocator::allocateImportedHostMemory(
+          VkMemoryRequirements*             req,
+    const VkMemoryDedicatedRequirements&    dedAllocReq,
+    const VkMemoryDedicatedAllocateInfo&    dedAllocInfo,
+          VkMemoryPropertyFlags             flags,
+          void*                             hostPointer,
+          DxvkMemory*                       resultMemory) {
+    if (!m_device->extensions().extExternalMemoryHost
+     || m_vkd->vkGetMemoryHostPointerPropertiesEXT == nullptr
+     || hostPointer == nullptr)
+      return false;
+
+    VkMemoryHostPointerPropertiesEXT hostProperties = { };
+    hostProperties.sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT;
+
+    if (m_vkd->vkGetMemoryHostPointerPropertiesEXT(m_device->vkd()->device(),
+          VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+          hostPointer, &hostProperties) != VK_SUCCESS)
+      return false;
+
+    const uint32_t allowedTypes = req->memoryTypeBits
+      & hostProperties.memoryTypeBits & getMemoryTypeMask(flags);
+    if (!allowedTypes)
+      return false;
+
+    VkImportMemoryHostPointerInfoEXT importInfo = { };
+    importInfo.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT;
+    importInfo.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+    importInfo.pHostPointer = hostPointer;
+    importInfo.pNext = dedAllocInfo.pNext;
+
+    VkMemoryDedicatedAllocateInfo dedicatedInfo = dedAllocInfo;
+    dedicatedInfo.pNext = &importInfo;
+
+    std::lock_guard<dxvk::mutex> lock(m_mutex);
+
+    for (uint32_t i = 0; i < m_memTypeCount; i++) {
+      if (!(allowedTypes & (1u << i)))
+        continue;
+
+      auto& type = m_memTypes[i];
+      DxvkDeviceMemory memory = allocateDeviceMemory(
+        type, req->size, flags, &dedicatedInfo);
+
+      if (memory.memHandle) {
+        *resultMemory = createMemory(type, memory);
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+
+  void DxvkMemoryAllocator::freeImportedHostPointer(void* hostPointer) {
+    if (hostPointer != nullptr)
+      VirtualFree(hostPointer, 0, MEM_RELEASE);
   }
 
 
@@ -282,12 +345,27 @@ namespace dxvk {
           VkDeviceSize          size,
           VkMemoryPropertyFlags properties,
     const void*                 next) {
+    const bool profile = env::getEnvVar("DXVK_LOG_UPLOAD_STAGES") == "1"
+                      && (properties & (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                        VK_MEMORY_PROPERTY_HOST_CACHED_BIT)) ==
+                         (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                          VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+    const auto totalStart = std::chrono::high_resolution_clock::now();
+    const auto elapsedUs = [](std::chrono::high_resolution_clock::time_point start) {
+      return uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::high_resolution_clock::now() - start).count());
+    };
+
+    const auto budgetStart = std::chrono::high_resolution_clock::now();
     // Re-query the driver budget before deciding anything, since chunk
     // allocations are rare enough for this not to matter for performance.
     updateMemoryHeapBudgets();
+    const uint64_t budgetUs = elapsedUs(budgetStart);
 
+    const auto freeStart = std::chrono::high_resolution_clock::now();
     // Preemptively free some unused allocations to reduce memory waste
     freeEmptyChunksInHeap(*type.heap, size);
+    const uint64_t freeUs = elapsedUs(freeStart);
 
     // If we would exceed the vram budget on a dedicated GPU, give up so
     // that the caller can fall back to a system memory type.
@@ -321,11 +399,16 @@ namespace dxvk {
     result.memFlags = properties;
     result.priority = priorityInfo.priority;
 
+    const auto vkAllocStart = std::chrono::high_resolution_clock::now();
     if (m_vkd->vkAllocateMemory(m_vkd->device(), &memoryInfo, nullptr, &result.memHandle) != VK_SUCCESS)
       return DxvkDeviceMemory();
+    const uint64_t vkAllocUs = elapsedUs(vkAllocStart);
 
+    uint64_t vkMapUs = 0;
     if (properties & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) {
+      const auto vkMapStart = std::chrono::high_resolution_clock::now();
       VkResult status = m_vkd->vkMapMemory(m_vkd->device(), result.memHandle, 0, VK_WHOLE_SIZE, 0, &result.memPointer);
+      vkMapUs = elapsedUs(vkMapStart);
 
       if (status != VK_SUCCESS) {
         Logger::err(str::format("DxvkMemoryAllocator: Mapping memory failed with ", status));
@@ -338,6 +421,17 @@ namespace dxvk {
 
     type.stats.memoryAllocated += size;
     m_device->adapter()->notifyHeapMemoryAlloc(type.heap->index, size);
+
+    const uint64_t totalUs = elapsedUs(totalStart);
+    static std::atomic<uint32_t> records = 0;
+    if (profile && totalUs >= 10000
+     && records.fetch_add(1, std::memory_order_relaxed) < 128) {
+      Logger::warn(str::format("AI vk_memory total_us=", totalUs,
+        " budget_us=", budgetUs, " free_us=", freeUs,
+        " vk_alloc_us=", vkAllocUs, " vk_map_us=", vkMapUs,
+        " size=", size, " type=", type.index, " flags=", properties));
+    }
+
     return result;
   }
 

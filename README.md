@@ -3,7 +3,36 @@
 >
 > Also English isn't my first language. I mainly speak Spanish (and some Portuguese), so I usually write the docs in Spanish, run them through a translator, and then edit the result. Some parts may sound a bit stiff or unnatural because of that. If anything is unclear, feel free to open an issue and I'll fix it.
 
-# DXVK-Sarek
+# DXVK-Sarek for Eschalon on macOS
+
+This repository tracks the DXVK-Sarek/D7VK work for running Eschalon: Book I through CrossOver on Apple Silicon.
+
+Base upstream revision: `0c0e8f6f62c7cb37dbf5d38413517efa00c08fef` (`v1.14.1`) from [pythonlover02/DXVK-Sarek](https://github.com/pythonlover02/DXVK-Sarek).
+
+The working configuration uses DirectX with these `dxvk.conf` options:
+
+```
+ddraw.emulateFullscreen = True
+d3d9.emulateFullscreen = True
+```
+
+The bottle uses `WINEMSYNC=1` and `DXVK_MANAGED_HOST_IMPORT=1`.
+
+Reference hashes for the user-tested fullscreen iteration without button delays:
+
+- `ddraw.dll`: `976429a1d875bd437aa1b6899090085f92e1a6afb92dcebf6e8452ef254dacd1`
+- `d3d9.dll`: `f9ea12295b3fba90098c56279ea26b345b7d92b5970718b7971208196b00e4c5`
+
+Diagnostic code remains in this source, but is inactive unless its environment switches are explicitly enabled. Removing it is not a behavior-preserving cleanup; any such cleanup needs a separate A/B gameplay test.
+
+Build the 32-bit DLLs with:
+
+```
+git submodule update --init --recursive
+meson setup build --cross-file build-win32.txt --buildtype release
+ninja -C build src/d3d9/d3d9.dll src/ddraw/ddraw.dll
+```
+
 
 **Vulkan 1.1/1.2 based implementation of D3D3, 5, 6, 7, 8, 9, 10 and 11 for Linux/Wine/Proton.**
 

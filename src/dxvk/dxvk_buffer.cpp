@@ -3,6 +3,9 @@
 #include "dxvk_device.h"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstring>
 
 namespace dxvk {
   
@@ -51,10 +54,43 @@ namespace dxvk {
     for (const auto& buffer : m_buffers)
       vkd->vkDestroyBuffer(vkd->device(), buffer.buffer, nullptr);
     vkd->vkDestroyBuffer(vkd->device(), m_buffer.buffer, nullptr);
+
+    for (auto& buffer : m_buffers)
+      buffer = DxvkBufferHandle();
+
+    DxvkBufferHandle buffer = std::exchange(m_buffer, DxvkBufferHandle());
+
+    // Imported host pages stay live until the Vulkan buffer and its memory
+    // handle have been destroyed. GPU retirement is governed by the normal
+    // command-list tracker before this buffer destructor is reached.
+    if (m_importedHostPointer != nullptr)
+      m_memAlloc->freeImportedHostPointer(m_importedHostPointer);
+
+    for (auto& entry : m_importedBuffers)
+      m_memAlloc->freeImportedHostPointer(entry.hostPointer);
+
+    const uint32_t importedCount = (m_importedHostPointer != nullptr ? 1 : 0)
+      + uint32_t(m_importedBuffers.size());
+    if (importedCount != 0) {
+      static std::atomic<uint32_t> releases = 0;
+      releases.fetch_add(importedCount, std::memory_order_relaxed);
+      Logger::warn(str::format("AM host_release count=", importedCount));
+    }
   }
   
   
-  DxvkBufferHandle DxvkBuffer::allocBuffer(VkDeviceSize sliceCount, bool clear) const {
+  DxvkBufferHandle DxvkBuffer::allocBuffer(VkDeviceSize sliceCount, bool clear) {
+    const bool profile = env::getEnvVar("DXVK_LOG_UPLOAD_STAGES") == "1"
+                      && (m_memFlags & (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                        VK_MEMORY_PROPERTY_HOST_CACHED_BIT)) ==
+                         (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                          VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+    const auto totalStart = std::chrono::high_resolution_clock::now();
+    const auto elapsedUs = [](std::chrono::high_resolution_clock::time_point start) {
+      return uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::high_resolution_clock::now() - start).count());
+    };
+
     auto vkd = m_device->vkd();
 
     VkBufferCreateInfo info;
@@ -69,6 +105,7 @@ namespace dxvk {
     
     DxvkBufferHandle handle;
 
+    const auto vkCreateStart = std::chrono::high_resolution_clock::now();
     if (vkd->vkCreateBuffer(vkd->device(),
           &info, nullptr, &handle.buffer) != VK_SUCCESS) {
       throw DxvkError(str::format(
@@ -76,7 +113,8 @@ namespace dxvk {
         "\n  size:  ", info.size,
         "\n  usage: ", info.usage));
     }
-    
+    const uint64_t vkCreateUs = elapsedUs(vkCreateStart);
+
     VkMemoryDedicatedRequirements dedicatedRequirements;
     dedicatedRequirements.sType                       = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS;
     dedicatedRequirements.pNext                       = VK_NULL_HANDLE;
@@ -98,8 +136,10 @@ namespace dxvk {
     dedMemoryAllocInfo.buffer = handle.buffer;
     dedMemoryAllocInfo.image  = VK_NULL_HANDLE;
 
+    const auto requirementsStart = std::chrono::high_resolution_clock::now();
     vkd->vkGetBufferMemoryRequirements2(
        vkd->device(), &memReqInfo, &memReq);
+    const uint64_t requirementsUs = elapsedUs(requirementsStart);
 
     // Use high memory priority for GPU-writable resources
     bool isGpuWritable = (m_info.access & (
@@ -118,16 +158,81 @@ namespace dxvk {
      && (m_info.usage & VK_BUFFER_USAGE_TRANSFER_SRC_BIT))
       hints.set(DxvkMemoryFlag::Transient);
 
+    void* hostPointer = nullptr;
+    bool importedHostMemory = false;
+
+    const bool tryHostImport = m_info.importHostMemory
+      && m_device->extensions().extExternalMemoryHost;
+    const auto importStart = std::chrono::high_resolution_clock::now();
+
+    if (tryHostImport) {
+      hostPointer = VirtualAlloc(nullptr, info.size,
+        MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+
+      if (hostPointer != nullptr) {
+        importedHostMemory = m_memAlloc->allocateImportedHostMemory(
+          &memReq.memoryRequirements, dedicatedRequirements, dedMemoryAllocInfo,
+          m_memFlags, hostPointer, &handle.memory);
+      }
+
+      if (!importedHostMemory) {
+        if (hostPointer != nullptr)
+          m_memAlloc->freeImportedHostPointer(hostPointer);
+        hostPointer = nullptr;
+
+        static std::atomic<uint32_t> failures = 0;
+        if (failures.fetch_add(1, std::memory_order_relaxed) < 16)
+          Logger::warn(str::format("AM host_import fallback size=", info.size));
+      }
+
+      static std::atomic<uint32_t> attempts = 0;
+      if (attempts.fetch_add(1, std::memory_order_relaxed) < 256) {
+        Logger::warn(str::format("AM host_import success=", importedHostMemory,
+          " elapsed_us=", elapsedUs(importStart), " size=", info.size,
+          " req_size=", memReq.memoryRequirements.size,
+          " req_alignment=", memReq.memoryRequirements.alignment));
+      }
+    }
+
     // Ask driver whether we should be using a dedicated allocation
-    handle.memory = m_memAlloc->alloc(&memReq.memoryRequirements,
-      dedicatedRequirements, dedMemoryAllocInfo, m_memFlags, hints);
-    
+    const auto allocStart = std::chrono::high_resolution_clock::now();
+    if (!importedHostMemory) {
+      handle.memory = m_memAlloc->alloc(&memReq.memoryRequirements,
+        dedicatedRequirements, dedMemoryAllocInfo, m_memFlags, hints);
+    }
+    const uint64_t allocUs = elapsedUs(allocStart);
+
+    const auto bindStart = std::chrono::high_resolution_clock::now();
     if (vkd->vkBindBufferMemory(vkd->device(), handle.buffer,
-        handle.memory.memory(), handle.memory.offset()) != VK_SUCCESS)
+        handle.memory.memory(), handle.memory.offset()) != VK_SUCCESS) {
+      if (importedHostMemory)
+        m_memAlloc->freeImportedHostPointer(hostPointer);
       throw DxvkError("DxvkBuffer: Failed to bind device memory");
-    
+    }
+    const uint64_t bindUs = elapsedUs(bindStart);
+
+    const auto clearStart = std::chrono::high_resolution_clock::now();
     if (clear && (m_memFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
       std::memset(handle.memory.mapPtr(0), 0, info.size);
+    const uint64_t clearUs = elapsedUs(clearStart);
+
+    const uint64_t totalUs = elapsedUs(totalStart);
+    static std::atomic<uint32_t> records = 0;
+    if (profile && totalUs >= 10000
+     && records.fetch_add(1, std::memory_order_relaxed) < 128) {
+      Logger::warn(str::format("AI vk_buffer total_us=", totalUs,
+        " vk_create_us=", vkCreateUs, " requirements_us=", requirementsUs,
+        " alloc_us=", allocUs, " bind_us=", bindUs, " clear_us=", clearUs,
+        " size=", info.size, " slices=", sliceCount, " stride=", m_physSliceStride,
+        " mem_flags=", m_memFlags, " host_import=", importedHostMemory));
+    }
+
+    if (importedHostMemory) {
+      if (m_buffer.buffer == VK_NULL_HANDLE)
+        m_importedHostPointer = hostPointer;
+      else
+        m_importedBuffers.push_back({ handle.buffer, hostPointer });
+    }
 
     return handle;
   }

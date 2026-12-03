@@ -1,7 +1,19 @@
+#include <atomic>
+#include <chrono>
+
 #include "dxvk_device.h"
 #include "dxvk_queue.h"
 
 namespace dxvk {
+
+  static bool ProfileActionStages() {
+    static const bool enabled = env::getEnvVar("DXVK_LOG_ACTION_STAGES") == "1";
+    if (!enabled)
+      return false;
+    static const std::string controlPath = env::getEnvVar("DXVK_ACTION_TRACE_CONTROL");
+    return controlPath.empty()
+        || GetFileAttributesA(controlPath.c_str()) != INVALID_FILE_ATTRIBUTES;
+  }
   
   DxvkSubmissionQueue::DxvkSubmissionQueue(DxvkDevice* device)
   : m_device(device),
@@ -104,9 +116,24 @@ namespace dxvk {
         std::lock_guard<dxvk::mutex> lock(m_mutexQueue);
 
         if (entry.submit.cmdList != nullptr) {
+          const bool actionProfile = ProfileActionStages();
+          const uint64_t startUs = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
           status = entry.submit.cmdList->submit(
             entry.submit.waitSync,
             entry.submit.wakeSync);
+          if (actionProfile) {
+            static std::atomic<uint32_t> records = 0;
+            const uint64_t endUs = std::chrono::duration_cast<std::chrono::microseconds>(
+              std::chrono::system_clock::now().time_since_epoch()).count();
+            if (records.fetch_add(1, std::memory_order_relaxed) < 4096) {
+              const uint32_t submission = records.load(std::memory_order_relaxed);
+              Logger::warn(str::format("BC submit ts_us=", startUs,
+                " end_ts_us=", endUs, " total_us=", endUs - startUs,
+                " submission=", submission,
+                " thread_id=", GetCurrentThreadId(), " result=", status));
+            }
+          }
         } else if (entry.present.presenter != nullptr) {
           status = entry.present.presenter->presentImage();
         }
@@ -175,6 +202,16 @@ namespace dxvk {
       // up any thread that's currently waiting on a resource in
       // order to reduce delays as much as possible.
       entry.submit.cmdList->notifyObjects();
+
+      if (ProfileActionStages()) {
+        static std::atomic<uint32_t> records = 0;
+        if (records.fetch_add(1, std::memory_order_relaxed) < 4096) {
+          const uint64_t tsUs = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+          Logger::warn(str::format("BC notify ts_us=", tsUs,
+            " thread_id=", GetCurrentThreadId()));
+        }
+      }
 
       lock.lock();
       m_pending -= 1;

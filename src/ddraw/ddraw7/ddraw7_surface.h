@@ -132,7 +132,7 @@ namespace dxvk {
 
     HRESULT InitializeOrUploadD3D9();
 
-    void DownloadSurfaceData();
+    void DownloadSurfaceData(uint32_t caller = UINT32_MAX);
 
     void SetShadowSurface(Com<DDraw7Surface>&& shadowSurf) {
       m_shadowSurf = shadowSurf;

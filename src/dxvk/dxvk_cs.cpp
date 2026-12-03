@@ -1,6 +1,18 @@
+#include <atomic>
+#include <chrono>
+
 #include "dxvk_cs.h"
 
 namespace dxvk {
+
+  static bool ProfileActionStages() {
+    static const bool enabled = env::getEnvVar("DXVK_LOG_ACTION_STAGES") == "1";
+    if (!enabled)
+      return false;
+    static const std::string controlPath = env::getEnvVar("DXVK_ACTION_TRACE_CONTROL");
+    return controlPath.empty()
+        || GetFileAttributesA(controlPath.c_str()) != INVALID_FILE_ATTRIBUTES;
+  }
   
   DxvkCsChunk::DxvkCsChunk() {
     
@@ -121,6 +133,16 @@ namespace dxvk {
       seq = ++m_chunksDispatched;
       m_chunksQueued.push_back(std::move(chunk));
     }
+
+    if (ProfileActionStages()) {
+      static std::atomic<uint32_t> records = 0;
+      if (records.fetch_add(1, std::memory_order_relaxed) < 4096) {
+        const uint64_t tsUs = std::chrono::duration_cast<std::chrono::microseconds>(
+          std::chrono::system_clock::now().time_since_epoch()).count();
+        Logger::warn(str::format("BE dispatch ts_us=", tsUs, " seq=", seq,
+          " thread_id=", GetCurrentThreadId()));
+      }
+    }
     
     m_condOnAdd.notify_one();
     return seq;
@@ -174,9 +196,23 @@ namespace dxvk {
         }
 
         for (auto& chunk : chunks) {
+          const bool actionProfile = ProfileActionStages();
+          const uint64_t startUs = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
           m_context->addStatCtr(DxvkStatCounter::CsChunkCount, 1);
 
           chunk->executeAll(m_context.ptr());
+
+          if (actionProfile) {
+            static std::atomic<uint32_t> records = 0;
+            const uint64_t endUs = std::chrono::duration_cast<std::chrono::microseconds>(
+              std::chrono::system_clock::now().time_since_epoch()).count();
+            if (records.fetch_add(1, std::memory_order_relaxed) < 4096) {
+              Logger::warn(str::format("BE execute ts_us=", startUs,
+                " end_ts_us=", endUs, " total_us=", endUs - startUs,
+                " thread_id=", GetCurrentThreadId()));
+            }
+          }
 
           // Use a separate mutex for the chunk counter, this
           // will only ever be contested if synchronization is

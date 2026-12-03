@@ -70,6 +70,9 @@ namespace dxvk {
     /// Resize the back buffer size to screen size when needed
     bool backBufferResize;
 
+    /// Emulate exclusive fullscreen with a borderless window when necessary
+    bool emulateFullscreen;
+
     /// Blits back to the proxied flippable surface and back again for presentation
     bool forceLegacyPresent;
 

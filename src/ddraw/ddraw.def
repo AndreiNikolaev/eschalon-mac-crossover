@@ -21,3 +21,5 @@ EXPORTS
   GetSurfaceFromDC            @20
   RegisterSpecialCase         @21
   ReleaseDDThreadLock         @22
+  DXVK_DDrawGetEventSnapshot  @23
+  DXVK_D3D7GetApiSnapshot     @24

@@ -5,6 +5,8 @@
 
 #include "../d3d_multithread.h"
 
+#include "../../wsi/wsi_window.h"
+
 #include "../ddraw7/ddraw7_interface.h"
 #include "../ddraw7/ddraw7_surface.h"
 
@@ -223,7 +225,32 @@ namespace dxvk {
       rt7 = static_cast<DDraw7Surface*>(surface);
     }
 
-    HRESULT hrRT = rt7->GetCommonSurface()->ValidateRTUsage7(isHALOrTNLHALDevice, true);
+    DDrawCommonSurface* commonSurface = rt7->GetCommonSurface();
+    if (m_commonIntf->GetModeChangeUnsupported()) {
+      DDrawModeSize* modeSize = m_commonIntf->GetModeSize();
+      if (modeSize->width && modeSize->height) {
+        if (commonSurface->IsDesc2Set()) {
+          DDSURFACEDESC2 desc = *commonSurface->GetDesc2();
+          desc.dwFlags |= DDSD_WIDTH | DDSD_HEIGHT;
+          desc.dwWidth = modeSize->width;
+          desc.dwHeight = modeSize->height;
+          if (desc.dwFlags & DDSD_PITCH)
+            desc.lPitch = modeSize->width * ((commonSurface->GetColorBitCount() + 7) / 8);
+          commonSurface->SetDesc2(desc);
+        }
+        if (commonSurface->IsDescSet()) {
+          DDSURFACEDESC desc = *commonSurface->GetDesc();
+          desc.dwFlags |= DDSD_WIDTH | DDSD_HEIGHT;
+          desc.dwWidth = modeSize->width;
+          desc.dwHeight = modeSize->height;
+          if (desc.dwFlags & DDSD_PITCH)
+            desc.lPitch = modeSize->width * ((commonSurface->GetColorBitCount() + 7) / 8);
+          commonSurface->SetDesc(desc);
+        }
+      }
+    }
+
+    HRESULT hrRT = commonSurface->ValidateRTUsage7(isHALOrTNLHALDevice, true);
     if (unlikely(FAILED(hrRT)))
       return hrRT;
 
@@ -237,6 +264,14 @@ namespace dxvk {
     DDSURFACEDESC2 desc;
     desc.dwSize = sizeof(DDSURFACEDESC2);
     surface->GetSurfaceDesc(&desc);
+
+    if (m_commonIntf->GetModeChangeUnsupported()) {
+      DDrawModeSize* modeSize = m_commonIntf->GetModeSize();
+      if (modeSize->width && modeSize->height) {
+        desc.dwWidth = modeSize->width;
+        desc.dwHeight = modeSize->height;
+      }
+    }
 
     DWORD backBufferWidth  = desc.dwWidth;
     DWORD BackBufferHeight = desc.dwHeight;
@@ -329,6 +364,15 @@ namespace dxvk {
       hr = device7->InitializeRTAndDS();
       if (unlikely(FAILED(hr)))
         return hr;
+
+      if (m_commonIntf->GetModeChangeUnsupported()) {
+        wsi::DxvkWindowState* windowState = m_commonIntf->GetWindowState();
+        wsi::saveWindowState(hWnd, windowState, true);
+        if (!wsi::enterFullscreenMode(wsi::getWindowMonitor(hWnd), hWnd, windowState, false)) {
+          Logger::err("D3D7Interface::CreateDevice: Failed to enter borderless fullscreen");
+          return DDERR_GENERIC;
+        }
+      }
 
       *ppd3dDevice = device7.ref();
     } catch (const DxvkError& e) {

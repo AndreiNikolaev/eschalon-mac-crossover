@@ -302,6 +302,17 @@ namespace dxvk {
      * \param [in] hints Memory hints
      * \returns Allocated memory slice
      */
+    bool allocateImportedHostMemory(
+            VkMemoryRequirements*             req,
+      const VkMemoryDedicatedRequirements&    dedAllocReq,
+      const VkMemoryDedicatedAllocateInfo&    dedAllocInfo,
+            VkMemoryPropertyFlags             flags,
+            void*                             hostPointer,
+            DxvkMemory*                       memory);
+
+    void freeImportedHostPointer(
+            void*                             hostPointer);
+
     DxvkMemory alloc(
       const VkMemoryRequirements*             req,
       const VkMemoryDedicatedRequirements&    dedAllocReq,

@@ -2,6 +2,8 @@
 
 #include "d3d9_caps.h"
 
+#include "../util/util_env.h"
+
 namespace dxvk {
 
   static int32_t parsePciId(const std::string& str) {
@@ -69,11 +71,19 @@ namespace dxvk {
     this->memoryTrackTest               = config.getOption<bool>        ("d3d9.memoryTrackTest",               false);
     this->supportVCache                 = config.getOption<bool>        ("d3d9.supportVCache",                 vendorId == uint32_t(DxvkGpuVendor::Nvidia));
     this->enableDialogMode              = config.getOption<bool>        ("d3d9.enableDialogMode",              false);
+    this->emulateFullscreen             = config.getOption<bool>        ("d3d9.emulateFullscreen",             false);
     this->forceSamplerTypeSpecConstants = config.getOption<bool>        ("d3d9.forceSamplerTypeSpecConstants", false);
     this->forceSwapchainMSAA            = config.getOption<int32_t>     ("d3d9.forceSwapchainMSAA",            -1);
     this->forceAspectRatio              = config.getOption<std::string> ("d3d9.forceAspectRatio",              "");
     this->forceRefreshRate              = config.getOption<int32_t>     ("d3d9.forceRefreshRate",              0u);
     this->allowDoNotWait                = config.getOption<bool>        ("d3d9.allowDoNotWait",                true);
+    this->profileQueueBeforeReadback    = env::getEnvVar("DXVK_PROFILE_QUEUE_BEFORE_READBACK") == "1";
+    this->profileDeviceIdleBeforeReadback = env::getEnvVar("DXVK_PROFILE_DEVICE_IDLE_BEFORE_READBACK") == "1";
+    this->profileDeviceIdleAfterPresent = env::getEnvVar("DXVK_PROFILE_DEVICE_IDLE_AFTER_PRESENT") == "1";
+    this->profileGpuTimestamps          = env::getEnvVar("DXVK_PROFILE_GPU_TIMESTAMPS") == "1";
+    this->batchUpDraws                  = env::getEnvVar("DXVK_BATCH_UP_DRAWS") != "0";
+    this->earlyImplicitFlush            = env::getEnvVar("DXVK_EARLY_IMPLICIT_FLUSH") != "0";
+    this->isolateReadbackChunks         = env::getEnvVar("DXVK_ISOLATE_READBACK_CHUNKS") == "1";
     this->allowDiscard                  = config.getOption<bool>        ("d3d9.allowDiscard",                  true);
     this->enumerateByDisplays           = config.getOption<bool>        ("d3d9.enumerateByDisplays",           true);
     this->longMad                       = config.getOption<bool>        ("d3d9.longMad",                       false);

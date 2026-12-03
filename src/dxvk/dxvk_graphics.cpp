@@ -1,3 +1,4 @@
+#include <atomic>
 #include <cstring>
 
 #include "../util/util_time.h"
@@ -11,6 +12,15 @@
 #include "dxvk_state_cache.h"
 
 namespace dxvk {
+
+  static bool ProfileActionStages() {
+    static const bool enabled = env::getEnvVar("DXVK_LOG_ACTION_STAGES") == "1";
+    if (!enabled)
+      return false;
+    static const std::string controlPath = env::getEnvVar("DXVK_ACTION_TRACE_CONTROL");
+    return controlPath.empty()
+        || GetFileAttributesA(controlPath.c_str()) != INVALID_FILE_ATTRIBUTES;
+  }
 
   DxvkGraphicsPipeline::DxvkGraphicsPipeline(
           DxvkPipelineManager*        pipeMgr,
@@ -705,14 +715,30 @@ namespace dxvk {
       info.pTessellationState = nullptr;
 
     // Time pipeline compilation for debugging purposes
+    const bool actionProfile = ProfileActionStages();
+    const uint64_t actionStartUs = std::chrono::duration_cast<std::chrono::microseconds>(
+      std::chrono::system_clock::now().time_since_epoch()).count();
     dxvk::high_resolution_clock::time_point t0, t1;
 
-    if (Logger::logLevel() <= LogLevel::Debug)
+    if (actionProfile || Logger::logLevel() <= LogLevel::Debug)
       t0 = dxvk::high_resolution_clock::now();
 
     VkPipeline pipeline = VK_NULL_HANDLE;
-    if (m_vkd->vkCreateGraphicsPipelines(m_vkd->device(),
-          m_pipeMgr->m_cache->handle(), 1, &info, nullptr, &pipeline) != VK_SUCCESS) {
+    const VkResult pipelineResult = m_vkd->vkCreateGraphicsPipelines(m_vkd->device(),
+      m_pipeMgr->m_cache->handle(), 1, &info, nullptr, &pipeline);
+
+    if (actionProfile) {
+      static std::atomic<uint32_t> records = 0;
+      if (records.fetch_add(1, std::memory_order_relaxed) < 1024) {
+        const uint64_t endUs = std::chrono::duration_cast<std::chrono::microseconds>(
+          std::chrono::system_clock::now().time_since_epoch()).count();
+        Logger::warn(str::format("BA pipeline ts_us=", actionStartUs,
+          " end_ts_us=", endUs, " total_us=", endUs - actionStartUs,
+          " thread_id=", GetCurrentThreadId(), " result=", pipelineResult));
+      }
+    }
+
+    if (pipelineResult != VK_SUCCESS) {
       Logger::err("DxvkGraphicsPipeline: Failed to compile pipeline");
       this->logPipelineState(LogLevel::Error, state);
       return VK_NULL_HANDLE;

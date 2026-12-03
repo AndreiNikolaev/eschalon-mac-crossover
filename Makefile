@@ -57,6 +57,7 @@ SUBMODULES := include/vulkan include/spirv
 NO_SUDO = @test -z "$$SUDO_USER" || { echo "error: do not build with sudo — run 'make' as your user"; exit 1; }
 
 .DELETE_ON_ERROR:
+.PRECIOUS: $(OUT)/build.%/build.ninja
 
 .PHONY: all x64 x32 dist release release-container clean help
 
@@ -75,7 +76,7 @@ $(OUT)/build.%/build.ninja: $(CROSSFILES) Makefile | $(OUT)
 	rm -rf $(@D)
 	$(MESON) setup --cross-file $(CROSSFILE_DIR)/$(CROSSFILE_$*) \
 	  --buildtype $(BUILDTYPE)                                   \
-	  --prefix $(abspath $(OUT))                                 \
+	  --prefix "$(abspath $(OUT))"                                 \
 	  $(MESON_STRIP)                                             \
 	  --bindir $(ARCHDIR_$*)                                     \
 	  --libdir $(ARCHDIR_$*)                                     \

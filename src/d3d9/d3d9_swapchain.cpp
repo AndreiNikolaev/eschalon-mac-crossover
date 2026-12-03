@@ -1318,7 +1318,8 @@ namespace dxvk {
 
     HMONITOR monitor = wsi::getDefaultMonitor();
 
-    if (!wsi::setWindowMode(monitor, m_window, &m_windowState, wsiMode))
+    if (!wsi::setWindowMode(monitor, m_window, &m_windowState, wsiMode)
+     && !m_parent->GetOptions()->emulateFullscreen)
       return D3DERR_NOTAVAILABLE;
 
     if (wsi::getCurrentDisplayMode(monitor, &wsiMode))

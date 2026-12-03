@@ -142,6 +142,9 @@ namespace dxvk {
     /// Enable dialog mode (ie. no exclusive fullscreen)
     bool enableDialogMode;
 
+    /// Allow borderless fullscreen when native mode switching fails
+    bool emulateFullscreen;
+
     /// Always use a spec constant to determine sampler type (instead of just in PS 1.x)
     /// Works around a game bug in Halo CE where it gives cube textures to 2d/volume samplers
     bool forceSamplerTypeSpecConstants;
@@ -155,6 +158,15 @@ namespace dxvk {
 
     /// Allow D3DLOCK_DONOTWAIT
     bool allowDoNotWait;
+
+    /// Temporary diagnostic: split queued work from readback completion.
+    bool profileQueueBeforeReadback;
+    bool profileDeviceIdleBeforeReadback;
+    bool profileDeviceIdleAfterPresent;
+    bool profileGpuTimestamps;
+    bool batchUpDraws;
+    bool earlyImplicitFlush;
+    bool isolateReadbackChunks;
 
     /// Allow D3DLOCK_DISCARD
     bool allowDiscard;

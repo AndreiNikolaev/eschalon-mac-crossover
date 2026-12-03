@@ -14,8 +14,11 @@
 #include "dxvk_signal.h"
 #include "dxvk_staging.h"
 #include "dxvk_stats.h"
+#include "../util/util_time.h"
 
 namespace dxvk {
+
+  void AddD3D9CsRenderPassTime(uint32_t stage, uint64_t elapsedUs);
   
   /**
    * \brief Command buffer flags
@@ -264,8 +267,11 @@ namespace dxvk {
             VkDescriptorSet               descriptorSet,
             VkDescriptorUpdateTemplate    descriptorTemplate,
       const void*                         data) {
+      auto start = dxvk::high_resolution_clock::now();
       m_vkd->vkUpdateDescriptorSetWithTemplate(m_vkd->device(),
         descriptorSet, descriptorTemplate, data);
+      AddD3D9CsRenderPassTime(0, std::chrono::duration_cast<std::chrono::microseconds>(
+        dxvk::high_resolution_clock::now() - start).count());
     }
 
 
@@ -325,9 +331,12 @@ namespace dxvk {
             VkDescriptorSet           descriptorSet,
             uint32_t                  dynamicOffsetCount,
       const uint32_t*                 pDynamicOffsets) {
+      auto start = dxvk::high_resolution_clock::now();
       m_vkd->vkCmdBindDescriptorSets(m_execBuffer,
         pipeline, pipelineLayout, 0, 1,
         &descriptorSet, dynamicOffsetCount, pDynamicOffsets);
+      AddD3D9CsRenderPassTime(1, std::chrono::duration_cast<std::chrono::microseconds>(
+        dxvk::high_resolution_clock::now() - start).count());
     }
     
     
@@ -343,8 +352,11 @@ namespace dxvk {
     void cmdBindPipeline(
             VkPipelineBindPoint     pipelineBindPoint,
             VkPipeline              pipeline) {
+      auto start = dxvk::high_resolution_clock::now();
       m_vkd->vkCmdBindPipeline(m_execBuffer,
         pipelineBindPoint, pipeline);
+      AddD3D9CsRenderPassTime(3, std::chrono::duration_cast<std::chrono::microseconds>(
+        dxvk::high_resolution_clock::now() - start).count());
     }
 
 
@@ -531,9 +543,12 @@ namespace dxvk {
             uint32_t                instanceCount,
             uint32_t                firstVertex,
             uint32_t                firstInstance) {
+      auto start = dxvk::high_resolution_clock::now();
       m_vkd->vkCmdDraw(m_execBuffer,
         vertexCount, instanceCount,
         firstVertex, firstInstance);
+      AddD3D9CsRenderPassTime(2, std::chrono::duration_cast<std::chrono::microseconds>(
+        dxvk::high_resolution_clock::now() - start).count());
     }
     
     
@@ -705,8 +720,11 @@ namespace dxvk {
       const void*                   pData) {
       m_cmdBuffersUsed.set(cmdBuffer);
 
+      auto start = dxvk::high_resolution_clock::now();
       m_vkd->vkCmdUpdateBuffer(getCmdBuffer(cmdBuffer),
         dstBuffer, dstOffset, dataSize, pData);
+      AddD3D9CsRenderPassTime(4, std::chrono::duration_cast<std::chrono::microseconds>(
+        dxvk::high_resolution_clock::now() - start).count());
     }
     
     
@@ -769,10 +787,12 @@ namespace dxvk {
     
     
     void cmdWriteTimestamp(
+            DxvkCmdBuffer           cmdBuffer,
             VkPipelineStageFlagBits pipelineStage,
             VkQueryPool             queryPool,
             uint32_t                query) {
-      m_vkd->vkCmdWriteTimestamp(m_execBuffer,
+      m_cmdBuffersUsed.set(cmdBuffer);
+      m_vkd->vkCmdWriteTimestamp(getCmdBuffer(cmdBuffer),
         pipelineStage, queryPool, query);
     }
     

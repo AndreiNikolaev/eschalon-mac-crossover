@@ -5,7 +5,30 @@
 #include "dxvk_device.h"
 #include "dxvk_context.h"
 
+#include <atomic>
+
 namespace dxvk {
+
+  static std::atomic<uint64_t> s_csRenderPassCounts[9] = { };
+  static std::atomic<uint64_t> s_csRenderPassTimes[5] = { };
+
+  void AddD3D9CsRenderPassTime(uint32_t stage, uint64_t elapsedUs) {
+    if (stage < std::size(s_csRenderPassTimes))
+      s_csRenderPassTimes[stage].fetch_add(elapsedUs, std::memory_order_relaxed);
+  }
+
+  void AddD3D9CsRenderPassCount(uint32_t operation) {
+    if (operation < std::size(s_csRenderPassCounts))
+      s_csRenderPassCounts[operation].fetch_add(1, std::memory_order_relaxed);
+  }
+
+  bool GetD3D9CsRenderPassSnapshot(uint64_t* counts) {
+    for (uint32_t i = 0; i < std::size(s_csRenderPassCounts); i++)
+      counts[i] = s_csRenderPassCounts[i].exchange(0, std::memory_order_relaxed);
+    for (uint32_t i = 0; i < std::size(s_csRenderPassTimes); i++)
+      counts[9 + i] = s_csRenderPassTimes[i].exchange(0, std::memory_order_relaxed);
+    return true;
+  }
 
   DxvkContext::DxvkContext(const Rc<DxvkDevice>& device)
   : m_device      (device),
@@ -1409,6 +1432,7 @@ namespace dxvk {
           uint32_t firstVertex,
           uint32_t firstInstance) {
     if (this->commitGraphicsState<false, false>()) {
+      AddD3D9CsRenderPassCount(1);
       m_cmd->cmdDraw(
         vertexCount, instanceCount,
         firstVertex, firstInstance);
@@ -2141,8 +2165,11 @@ namespace dxvk {
     const Rc<DxvkBuffer>&           buffer,
           VkDeviceSize              offset,
           VkDeviceSize              size,
-    const void*                     data) {
+    const void*                     data,
+    const Rc<DxvkGpuQuery>&         timestampStart,
+    const Rc<DxvkGpuQuery>&         timestampEnd) {
     bool replaceBuffer = this->tryInvalidateDeviceLocalBuffer(buffer, size);
+    AddD3D9CsRenderPassCount(0);
     auto bufferSlice = buffer->getSliceHandle(offset, size);
 
     if (!replaceBuffer) {
@@ -2156,11 +2183,17 @@ namespace dxvk {
       ? DxvkCmdBuffer::InitBuffer
       : DxvkCmdBuffer::ExecBuffer;
 
+    if (timestampStart != nullptr)
+      this->writeTimestamp(timestampStart, cmdBuffer);
+
     m_cmd->cmdUpdateBuffer(cmdBuffer,
       bufferSlice.handle,
       bufferSlice.offset,
       bufferSlice.length,
       data);
+
+    if (timestampEnd != nullptr)
+      this->writeTimestamp(timestampEnd, cmdBuffer);
 
     auto& barriers = replaceBuffer
       ? m_initBarriers
@@ -2585,8 +2618,28 @@ namespace dxvk {
   }
 
 
-  void DxvkContext::writeTimestamp(const Rc<DxvkGpuQuery>& query) {
-    m_queryManager.writeTimestamp(m_cmd, query);
+  void DxvkContext::writeTimestamp(
+    const Rc<DxvkGpuQuery>& query,
+          DxvkCmdBuffer     cmdBuffer) {
+    if (cmdBuffer == DxvkCmdBuffer::ExecBuffer) {
+      m_queryManager.writeTimestamp(m_cmd, query);
+      return;
+    }
+
+    // Diagnostic-only path. Ordinary timestamp callers retain the query
+    // manager's ExecBuffer behavior above.
+    DxvkGpuQueryHandle handle = m_queryManager.m_pool->allocQuery(query->type());
+
+    query->begin(m_cmd);
+    query->addQueryHandle(handle);
+    query->end();
+
+    m_cmd->resetQuery(handle.queryPool, handle.queryId);
+    m_cmd->cmdWriteTimestamp(cmdBuffer,
+      VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+      handle.queryPool,
+      handle.queryId);
+    m_cmd->trackResource<DxvkAccess::None>(query);
   }
 
 
@@ -3854,6 +3907,9 @@ namespace dxvk {
 
   void DxvkContext::startRenderPass() {
     if (!m_flags.test(DxvkContextFlag::GpRenderPassBound)) {
+      AddD3D9CsRenderPassCount(2);
+      if (m_flags.test(DxvkContextFlag::GpRenderPassSuspended))
+        AddD3D9CsRenderPassCount(4);
       this->applyRenderTargetLoadLayouts();
       this->flushClears(true);
 
@@ -3898,6 +3954,7 @@ namespace dxvk {
     m_cpActivePipeline = VK_NULL_HANDLE;
 
     if (m_flags.test(DxvkContextFlag::GpRenderPassBound)) {
+      AddD3D9CsRenderPassCount(3);
       m_flags.clr(DxvkContextFlag::GpRenderPassBound);
 
       this->pauseTransformFeedback();
@@ -4207,6 +4264,7 @@ namespace dxvk {
     // which between them cover every point at which something else may
     // have bound a pipeline.
     if (pipeline != m_gpActivePipeline) {
+      AddD3D9CsRenderPassCount(5);
       m_gpActivePipeline = pipeline;
 
       m_cmd->cmdBindPipeline(
@@ -4247,6 +4305,8 @@ namespace dxvk {
 
   template<VkPipelineBindPoint BindPoint>
   void DxvkContext::updateShaderResources(const DxvkPipelineLayout* layout) {
+    if (BindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS)
+      AddD3D9CsRenderPassCount(6);
     std::array<DxvkDescriptorInfo, MaxNumActiveBindings> descriptors;
 
     // Assume that all bindings are active as a fast path
@@ -4418,6 +4478,8 @@ namespace dxvk {
           VkDescriptorSet         set,
     const DxvkPipelineLayout*     layout) {
     if (set) {
+      if (BindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS)
+        AddD3D9CsRenderPassCount(7);
       std::array<uint32_t, MaxNumActiveBindings> offsets;
 
       for (uint32_t i = 0; i < layout->dynamicBindingCount(); i++) {
@@ -4812,6 +4874,8 @@ namespace dxvk {
 
   template<VkPipelineBindPoint BindPoint>
   void DxvkContext::updatePushConstants() {
+    if (BindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS)
+      AddD3D9CsRenderPassCount(8);
     m_flags.clr(DxvkContextFlag::DirtyPushConstants);
 
     auto layout = BindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS

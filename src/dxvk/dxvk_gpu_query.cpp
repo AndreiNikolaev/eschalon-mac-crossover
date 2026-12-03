@@ -310,6 +310,7 @@ namespace dxvk {
       handle.queryId);
     
     cmd->cmdWriteTimestamp(
+      DxvkCmdBuffer::ExecBuffer,
       VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
       handle.queryPool,
       handle.queryId);

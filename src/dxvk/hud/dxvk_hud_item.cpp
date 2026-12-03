@@ -1,4 +1,5 @@
 #include "dxvk_hud_item.h"
+#include "../../util/util_env.h"
 
 #include <iomanip>
 #include <version.h>
@@ -214,12 +215,80 @@ namespace dxvk::hud {
   }
 
 
-  HudFrameTimeItem::HudFrameTimeItem() { }
-  HudFrameTimeItem::~HudFrameTimeItem() { }
+  HudFrameTimeItem::HudFrameTimeItem() {
+    const std::string path = env::getEnvVar("DXVK_FRAMETIME_LOG");
+    if (!path.empty()) {
+      m_frameTimeLog.open(path, std::ios::out | std::ios::trunc);
+      if (m_frameTimeLog.is_open()) {
+        if (HMODULE ddraw = ::GetModuleHandleA("ddraw.dll")) {
+          m_ddrawSnapshot = reinterpret_cast<DDrawSnapshot>(
+            ::GetProcAddress(ddraw, "DXVK_DDrawGetEventSnapshot"));
+          m_d3d7Snapshot = reinterpret_cast<D3D7Snapshot>(
+            ::GetProcAddress(ddraw, "DXVK_D3D7GetApiSnapshot"));
+        }
+        if (HMODULE d3d9 = ::GetModuleHandleA("d3d9.dll")) {
+          m_d3d9LockProfileSnapshot = reinterpret_cast<DDrawSnapshot>(
+            ::GetProcAddress(d3d9, "DXVK_D3D9GetLockProfileSnapshot"));
+          m_csRenderPassSnapshot = reinterpret_cast<D3D7Snapshot>(
+            ::GetProcAddress(d3d9, "DXVK_D3D9GetCsRenderPassSnapshot"));
+          m_gpuTimestampSnapshot = reinterpret_cast<D3D7Snapshot>(
+            ::GetProcAddress(d3d9, "DXVK_D3D9GetGpuTimestampSnapshot"));
+        }
+        m_frameTimeLog << "frame,elapsed_us,frame_time_us,download_us,upload_us,present_us,download_count,upload_count,present_count,legacy_lock_us,d3d9_lock_us,pixel_copy_us,unused3,unused4,unused5,lock_flags_seen,ro_alloc_us,ro_copy_us,ro_cs_sync_us,ro_flush_us,ro_gpu_wait_us,ro_lock_total_us,ro_pre_gpu_wait_us,ro_post_gpu_wait_us,post_present_gpu_wait_us,post_present_total_us,ro_alloc_count,ro_copy_count,ro_cs_sync_count,ro_flush_count,ro_gpu_wait_count,ro_lock_count,ro_pre_gpu_wait_count,ro_post_gpu_wait_count,post_present_gpu_wait_count,post_present_total_count,d3d7_draw_up_count,d3d7_draw_indexed_up_count,d3d7_draw_strided_count,d3d7_draw_indexed_strided_count,d3d7_draw_vb_count,d3d7_draw_indexed_vb_count,d3d7_begin_scene_count,d3d7_end_scene_count,d3d7_set_rt_count,d3d7_clear_count,d3d7_set_viewport_count,d3d7_set_texture_count,d3d7_set_tss_count,d3d7_set_rs_count,ddraw_init_upload_calls,d3d7_vertex_count,cs_update_buffer_count,cs_draw_count,cs_render_pass_start_count,cs_render_pass_spill_count,cs_suspended_resume_count,cs_pipeline_bind_count,cs_graphics_resource_update_count,cs_descriptor_set_bind_count,cs_push_constant_update_count,cs_descriptor_update_us,cs_descriptor_bind_us,cs_vk_cmd_draw_us,cs_vk_bind_pipeline_us,cs_vk_cmd_update_us,gpu_up_update_us,gpu_up_draw_us,gpu_up_sample_count,gpu_up_failure_count\n";
+      }
+    }
+  }
+
+  HudFrameTimeItem::~HudFrameTimeItem() {
+    if (m_frameTimeLog.is_open())
+      m_frameTimeLog.close();
+  }
 
 
   void HudFrameTimeItem::update(dxvk::high_resolution_clock::time_point time) {
     auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(time - m_lastUpdate);
+
+    if (m_frameTimeLog.is_open()) {
+      if (m_frameTimeLogFirst) {
+        m_frameTimeLogFirst = false;
+      } else {
+        uint64_t eventTimes[3] = { };
+        uint64_t eventCounts[10] = { };
+        uint64_t lockProfileTimes[10] = { };
+        uint64_t lockProfileCounts[10] = { };
+        uint64_t d3d7Counts[16] = { };
+        uint64_t csRenderPassCounts[14] = { };
+        uint64_t gpuTimestampProfile[4] = { };
+        if (m_ddrawSnapshot != nullptr)
+          m_ddrawSnapshot(eventTimes, eventCounts);
+        if (m_d3d9LockProfileSnapshot != nullptr)
+          m_d3d9LockProfileSnapshot(lockProfileTimes, lockProfileCounts);
+        if (m_d3d7Snapshot != nullptr)
+          m_d3d7Snapshot(d3d7Counts);
+        if (m_csRenderPassSnapshot != nullptr)
+          m_csRenderPassSnapshot(csRenderPassCounts);
+        if (m_gpuTimestampSnapshot != nullptr)
+          m_gpuTimestampSnapshot(gpuTimestampProfile);
+        m_frameTimeLog << m_frameTimeLogIndex++ << ","
+                       << elapsed.count() << ","
+                       << elapsed.count() << ","
+                       << eventTimes[0] << "," << eventTimes[1] << "," << eventTimes[2] << ",";
+        for (uint32_t i = 0; i < std::size(eventCounts); i++)
+          m_frameTimeLog << eventCounts[i] << ",";
+        for (uint32_t i = 0; i < std::size(lockProfileTimes); i++)
+          m_frameTimeLog << lockProfileTimes[i] << ",";
+        for (uint32_t i = 0; i < std::size(lockProfileCounts); i++)
+          m_frameTimeLog << lockProfileCounts[i] << ",";
+        for (uint32_t i = 0; i < std::size(d3d7Counts); i++)
+          m_frameTimeLog << d3d7Counts[i] << ",";
+        for (uint32_t i = 0; i < std::size(csRenderPassCounts); i++)
+          m_frameTimeLog << csRenderPassCounts[i] << ",";
+        for (uint32_t i = 0; i < std::size(gpuTimestampProfile); i++)
+          m_frameTimeLog << gpuTimestampProfile[i] << (i + 1 == std::size(gpuTimestampProfile) ? "\n" : ",");
+        if ((m_frameTimeLogIndex % 60) == 0)
+          m_frameTimeLog.flush();
+      }
+    }
 
     m_dataPoints[m_dataPointId] = float(elapsed.count());
     m_dataPointId = (m_dataPointId + 1) % NumDataPoints;

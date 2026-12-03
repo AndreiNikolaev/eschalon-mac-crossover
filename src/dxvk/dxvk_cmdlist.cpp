@@ -1,7 +1,19 @@
+#include <atomic>
+#include <chrono>
+
 #include "dxvk_cmdlist.h"
 #include "dxvk_device.h"
 
 namespace dxvk {
+
+  static bool ProfileActionStages() {
+    static const bool enabled = env::getEnvVar("DXVK_LOG_ACTION_STAGES") == "1";
+    if (!enabled)
+      return false;
+    static const std::string controlPath = env::getEnvVar("DXVK_ACTION_TRACE_CONTROL");
+    return controlPath.empty()
+        || GetFileAttributesA(controlPath.c_str()) != INVALID_FILE_ATTRIBUTES;
+  }
     
   DxvkCommandList::DxvkCommandList(DxvkDevice* device)
   : m_device        (device),
@@ -126,12 +138,26 @@ namespace dxvk {
   
   
   VkResult DxvkCommandList::synchronize() {
+    const bool actionProfile = ProfileActionStages();
+    const uint64_t startUs = std::chrono::duration_cast<std::chrono::microseconds>(
+      std::chrono::system_clock::now().time_since_epoch()).count();
     VkResult status = VK_TIMEOUT;
     
     while (status == VK_TIMEOUT) {
       status = m_vkd->vkWaitForFences(
         m_vkd->device(), 1, &m_fence, VK_FALSE,
         1'000'000'000ull);
+    }
+
+    if (actionProfile) {
+      static std::atomic<uint32_t> records = 0;
+      const uint64_t endUs = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+      if (records.fetch_add(1, std::memory_order_relaxed) < 4096) {
+        Logger::warn(str::format("BC fence ts_us=", startUs,
+          " end_ts_us=", endUs, " wait_us=", endUs - startUs,
+          " thread_id=", GetCurrentThreadId(), " result=", status));
+      }
     }
     
     return status;

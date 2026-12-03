@@ -3,6 +3,8 @@
 #include "ddraw_include.h"
 #include "ddraw_options.h"
 
+#include "../wsi/wsi_window.h"
+
 #include <unordered_set>
 #include <unordered_map>
 
@@ -151,6 +153,18 @@ namespace dxvk {
       return &m_modeSize;
     }
 
+    void SetModeChangeUnsupported(bool unsupported) {
+      m_modeChangeUnsupported = unsupported;
+    }
+
+    bool GetModeChangeUnsupported() const {
+      return m_modeChangeUnsupported;
+    }
+
+    wsi::DxvkWindowState* GetWindowState() {
+      return &m_windowState;
+    }
+
     void SetAdapterIdentifier(const d3d9::D3DADAPTER_IDENTIFIER9& adapterIdentifier9) {
       m_adapterIdentifier9 = adapterIdentifier9;
     }
@@ -223,6 +237,8 @@ namespace dxvk {
 
     DDrawCommonSurface*               m_ps                 = nullptr;
     DDrawModeSize                     m_modeSize           = { };
+    bool                              m_modeChangeUnsupported = false;
+    wsi::DxvkWindowState              m_windowState        = { };
 
     d3d9::D3DADAPTER_IDENTIFIER9      m_adapterIdentifier9 = { };
 

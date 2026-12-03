@@ -1,5 +1,9 @@
 #include "ddraw7_surface.h"
 
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+
 #include "../d3d_common_device.h"
 
 #include "../ddraw_gamma.h"
@@ -9,6 +13,59 @@
 #include "../ddraw4/ddraw4_surface.h"
 
 namespace dxvk {
+
+  void AddDDrawEventTime(int event, uint64_t elapsedUs);
+  void AddDDrawDownloadCaller(uint32_t caller);
+  void AddDDrawLockFlags(uint32_t flags);
+  void AddD3D7ApiCount(uint32_t operation, uint64_t count = 1);
+
+  static bool ProfileDDrawActions() {
+    static const bool enabled = env::getEnvVar("DXVK_LOG_ACTION_STAGES") == "1";
+    static std::atomic<uint32_t> records = 0;
+    if (!enabled)
+      return false;
+    const std::string controlPath = env::getEnvVar("DXVK_ACTION_TRACE_CONTROL");
+    if (!controlPath.empty() && GetFileAttributesA(controlPath.c_str()) == INVALID_FILE_ATTRIBUTES)
+      return false;
+    return records.fetch_add(1, std::memory_order_relaxed) < 4096;
+  }
+
+  static uint64_t DDrawActionTimestampUs() {
+    return std::chrono::duration_cast<std::chrono::microseconds>(
+      std::chrono::system_clock::now().time_since_epoch()).count();
+  }
+
+  static void TraceDDrawAction(const char* stage, uint32_t caller, uint64_t startUs) {
+    static std::atomic<uint32_t> records = 0;
+    if (!ProfileDDrawActions()
+     || records.fetch_add(1, std::memory_order_relaxed) >= 4096)
+      return;
+    const uint64_t nowUs = DDrawActionTimestampUs();
+    Logger::warn(str::format("AS action stage=", stage, " caller=", caller,
+      " ts_us=", nowUs, " elapsed_us=", nowUs - startUs));
+  }
+
+  class DDrawEventTimer {
+  public:
+    explicit DDrawEventTimer(int event)
+      : m_event(event), m_start(std::chrono::high_resolution_clock::now()) { }
+    ~DDrawEventTimer() {
+      const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::high_resolution_clock::now() - m_start);
+      AddDDrawEventTime(m_event, elapsed.count());
+    }
+  private:
+    int m_event;
+    std::chrono::high_resolution_clock::time_point m_start;
+  };
+
+  void DDraw7Present(d3d9::IDirect3DDevice9* device) {
+    const uint64_t actionStart = DDrawActionTimestampUs();
+    TraceDDrawAction("present_begin", 0, actionStart);
+    DDrawEventTimer timer(2);
+    device->Present(NULL, NULL, NULL, NULL);
+    TraceDDrawAction("present_end", 0, actionStart);
+  }
 
   DDraw7Surface::DDraw7Surface(
         DDrawCommonSurface* commonSurf,
@@ -259,6 +316,8 @@ namespace dxvk {
   }
 
   HRESULT STDMETHODCALLTYPE DDraw7Surface::Blt(LPRECT lpDestRect, LPDIRECTDRAWSURFACE7 lpDDSrcSurface, LPRECT lpSrcRect, DWORD dwFlags, LPDDBLTFX lpDDBltFx) {
+    const uint64_t actionStart = DDrawActionTimestampUs();
+    TraceDDrawAction("blt_begin", m_commonSurf->IsPrimarySurface() ? 1 : 0, actionStart);
     if (unlikely(lpDDSrcSurface != nullptr
              && !DDrawCommonInterface::IsWrappedSurface(lpDDSrcSurface))) {
       Logger::err("DDraw7Surface::Blt: Received an unwrapped source surface");
@@ -269,16 +328,18 @@ namespace dxvk {
     // depth stencils, for both the source surface and the current surface
     if (likely(lpDDSrcSurface != nullptr)) {
       DDraw7Surface* sourceSurface = static_cast<DDraw7Surface*>(lpDDSrcSurface);
-      sourceSurface->DownloadSurfaceData();
+      sourceSurface->DownloadSurfaceData(0);
     }
+    TraceDDrawAction("blt_source_download_end", 0, actionStart);
     // No point in downloading the destination surface if it's going to be overwritten
     if ((lpDDBltFx == nullptr || (dwFlags & DDBLT_COLORFILL) || (dwFlags & DDBLT_DEPTHFILL)) &&
          m_commonSurf->IsFullSurfaceLock(lpDestRect, nullptr)) {
       m_commonSurf->UnDirtyD3D9Surface();
     } else {
-      DownloadSurfaceData();
+      DownloadSurfaceData(1);
     }
 
+    TraceDDrawAction("blt_downloads_end", 0, actionStart);
     d3d9::IDirect3DDevice9* d3d9Device = m_commonSurf->GetRefreshedD3D9Device();
     if (likely(d3d9Device != nullptr)) {
       const bool exclusiveMode = m_commonIntf->GetCooperativeLevel() & DDSCL_EXCLUSIVE;
@@ -290,8 +351,11 @@ namespace dxvk {
         DDraw7Surface* renderTarget = m_commonSurf->GetCommonD3DDevice()->GetCurrentRenderTarget7();
 
         if (sourceSurface == renderTarget) {
+          TraceDDrawAction("blt_upload_begin", 1, actionStart);
           renderTarget->InitializeOrUploadD3D9();
-          d3d9Device->Present(NULL, NULL, NULL, NULL);
+          TraceDDrawAction("blt_upload_end", 1, actionStart);
+          DDraw7Present(d3d9Device);
+          TraceDDrawAction("blt_end", 1, actionStart);
           return DD_OK;
         }
       }
@@ -307,6 +371,7 @@ namespace dxvk {
     if (unlikely(FAILED(hr)))
       return hr;
 
+    TraceDDrawAction("blt_proxy_end", 0, actionStart);
     m_commonSurf->DirtyDDrawSurface();
 
     if (m_shadowSurf != nullptr && d3d9Device != nullptr) {
@@ -316,10 +381,11 @@ namespace dxvk {
                                  false : true;
       if (shouldPresent) {
         InitializeOrUploadD3D9();
-        d3d9Device->Present(NULL, NULL, NULL, NULL);
+        DDraw7Present(d3d9Device);
       }
     }
 
+    TraceDDrawAction("blt_end", 0, actionStart);
     return DD_OK;
   }
 
@@ -340,7 +406,7 @@ namespace dxvk {
     // depth stencils, for both the source surface and the current surface
     if (likely(lpDDSrcSurface != nullptr)) {
       DDraw7Surface* sourceSurface = static_cast<DDraw7Surface*>(lpDDSrcSurface);
-      sourceSurface->DownloadSurfaceData();
+      sourceSurface->DownloadSurfaceData(2);
       sourceFullSurfaceRect = sourceSurface->GetCommonSurface()->GetFullSurfaceRect();
     }
     // No point in downloading the destination surface if it's going to be overwritten
@@ -348,7 +414,7 @@ namespace dxvk {
         m_commonSurf->IsFullSurfaceLock(lpSrcRect, sourceFullSurfaceRect)) {
       m_commonSurf->UnDirtyD3D9Surface();
     } else {
-      DownloadSurfaceData();
+      DownloadSurfaceData(3);
     }
 
     d3d9::IDirect3DDevice9* d3d9Device = m_commonSurf->GetRefreshedD3D9Device();
@@ -363,7 +429,7 @@ namespace dxvk {
 
         if (sourceSurface == renderTarget) {
           renderTarget->InitializeOrUploadD3D9();
-          d3d9Device->Present(NULL, NULL, NULL, NULL);
+          DDraw7Present(d3d9Device);
           return DD_OK;
         }
       }
@@ -388,7 +454,7 @@ namespace dxvk {
                                  false : true;
       if (shouldPresent) {
         InitializeOrUploadD3D9();
-        d3d9Device->Present(NULL, NULL, NULL, NULL);
+        DDraw7Present(d3d9Device);
       }
     }
 
@@ -560,7 +626,7 @@ namespace dxvk {
         InitializeOrUploadD3D9();
       }
 
-      d3d9Device->Present(NULL, NULL, NULL, NULL);
+      DDraw7Present(d3d9Device);
 
     } else {
       // Update the VBlank wait status based on the flip flags
@@ -664,7 +730,7 @@ namespace dxvk {
     }
 
     // Write back any dirty surface data from bound D3D9 back buffers or depth stencils
-    DownloadSurfaceData();
+    DownloadSurfaceData(4);
 
     return GetShadowOrProxied()->GetDC(lphDC);
   }
@@ -729,8 +795,9 @@ namespace dxvk {
   }
 
   HRESULT STDMETHODCALLTYPE DDraw7Surface::Lock(LPRECT lpDestRect, LPDDSURFACEDESC2 lpDDSurfaceDesc, DWORD dwFlags, HANDLE hEvent) {
+    AddDDrawLockFlags(dwFlags);
     // Write back any dirty surface data from bound D3D9 back buffers or depth stencils
-    DownloadSurfaceData();
+    DownloadSurfaceData(5);
 
     HRESULT hr = GetShadowOrProxied()->Lock(lpDestRect, lpDDSurfaceDesc, dwFlags, hEvent);
     if (unlikely(FAILED(hr)))
@@ -779,7 +846,7 @@ namespace dxvk {
                                    false : true;
         if (shouldPresent) {
           InitializeOrUploadD3D9();
-          d3d9Device->Present(NULL, NULL, NULL, NULL);
+          DDraw7Present(d3d9Device);
         }
       }
     }
@@ -900,7 +967,7 @@ namespace dxvk {
                                      false : true;
           if (shouldPresent) {
             InitializeOrUploadD3D9();
-            d3d9Device->Present(NULL, NULL, NULL, NULL);
+            DDraw7Present(d3d9Device);
           }
         }
       }
@@ -1140,6 +1207,7 @@ namespace dxvk {
   }
 
   HRESULT DDraw7Surface::InitializeOrUploadD3D9() {
+    AddD3D7ApiCount(14);
     // Currently ignores all P8 surfaces
     if (unlikely(m_commonSurf->SkipD3D9Operations()))
       return DD_OK;
@@ -1151,12 +1219,24 @@ namespace dxvk {
       return DD_OK;
 
     if (unlikely(!m_commonSurf->IsInitialized())) {
+      const bool profile = env::getEnvVar("DXVK_LOG_UPLOAD_STAGES") == "1";
+      const auto initStart = std::chrono::high_resolution_clock::now();
       const bool initRenderTarget = m_commonSurf->GetCommonD3DDevice()->IsCurrentRenderTarget(m_commonSurf.ptr());
 
       HRESULT hr = m_commonSurf->InitializeD3D9(initRenderTarget);
       if (unlikely(FAILED(hr))) {
         Logger::err(str::format("DDraw7Surface::InitializeOrUploadD3D9: Failed to initialize surface nr. [[7-", std::hex, this, "]]"));
         return hr;
+      }
+
+      if (profile) {
+        const RECT* rect = m_commonSurf->GetFullSurfaceRect();
+        Logger::warn(str::format("AE init type=", uint32_t(m_commonSurf->GetD3D9SurfaceType()),
+          " format=", uint32_t(m_commonSurf->GetD3D9Format()),
+          " w=", rect->right, " h=", rect->bottom,
+          " mips=", m_commonSurf->GetMipCount(),
+          " init_us=", std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::high_resolution_clock::now() - initStart).count()));
       }
 
       if (unlikely(m_commonSurf->GetD3D9SurfaceType() == D3D9SurfaceType::CubeTexture))
@@ -1166,7 +1246,9 @@ namespace dxvk {
     return UploadSurfaceData();
   }
 
-  void DDraw7Surface::DownloadSurfaceData() {
+  void DDraw7Surface::DownloadSurfaceData(uint32_t caller) {
+    const uint64_t actionStart = DDrawActionTimestampUs();
+    TraceDDrawAction("download_begin", caller, actionStart);
     // Some games, like The Settlers IV, use multiple devices for rendering, one to handle
     // terrain and the overall 3D scene, and one to create textures/sprites to overlay on
     // top of it. Since DXVK's D3D9 backend does not restrict cross-device surface/texture
@@ -1177,11 +1259,15 @@ namespace dxvk {
 
     // TODO: We are technically ignoring mip maps as is, though that will probably never be an issue
     if (m_commonSurf->IsD3D9SurfaceDirty() && m_commonSurf->IsInitialized()) {
+      if (caller < 6)
+        AddDDrawDownloadCaller(caller);
+      DDrawEventTimer timer(0);
       //Logger::debug(str::format("DDraw7Surface::DownloadSurfaceData: Downloading nr. [[7-", std::hex, this, "]]"));
       BlitToDDrawSurface<IDirectDrawSurface7, DDSURFACEDESC2>(GetShadowOrProxied(), m_commonSurf->GetD3D9Surface(),
                                                               m_commonSurf->IsDXTFormat());
       m_commonSurf->UnDirtyD3D9Surface();
     }
+    TraceDDrawAction("download_end", caller, actionStart);
   }
 
   inline void DDraw7Surface::InitializeAndAttachCubeFace(
@@ -1251,6 +1337,8 @@ namespace dxvk {
     //Fast skip
     if (!m_commonSurf->IsDDrawSurfaceDirty())
       return DD_OK;
+
+    DDrawEventTimer timer(1);
 
     //Logger::debug(str::format("DDraw7Surface::UploadSurfaceData: Uploading nr. [[7-", std::hex, this, "]]"));
 

@@ -12,6 +12,10 @@ namespace dxvk {
   Logger Logger::s_instance("d3d9.log");
   D3D9GlobalAnnotationList D3D9GlobalAnnotationList::s_instance;
 
+  bool GetD3D9LockProfileSnapshot(uint64_t* timesUs, uint64_t* counts);
+  bool GetD3D9CsRenderPassSnapshot(uint64_t* counts);
+  bool GetD3D9GpuTimestampSnapshot(uint64_t* counts);
+
   HRESULT CreateD3D9(
           bool           Extended,
           IDirect3D9Ex** ppDirect3D9Ex) {
@@ -99,6 +103,21 @@ extern "C" {
   }
 
   DLLEXPORT void __stdcall Direct3D9ForceHybridEnumeration(UINT uHybrid) {
+  }
+
+  // Diagnostic-only, private export. Not part of the D3D9 public API.
+  DLLEXPORT BOOL __stdcall DXVK_D3D9GetLockProfileSnapshot(uint64_t* timesUs, uint64_t* counts) {
+    return dxvk::GetD3D9LockProfileSnapshot(timesUs, counts) ? TRUE : FALSE;
+  }
+
+  // Diagnostic-only, private export. Not part of the D3D9 public API.
+  DLLEXPORT BOOL __stdcall DXVK_D3D9GetCsRenderPassSnapshot(uint64_t* counts) {
+    return dxvk::GetD3D9CsRenderPassSnapshot(counts) ? TRUE : FALSE;
+  }
+
+  // Diagnostic-only, private export. Not part of the D3D9 public API.
+  DLLEXPORT BOOL __stdcall DXVK_D3D9GetGpuTimestampSnapshot(uint64_t* counts) {
+    return dxvk::GetD3D9GpuTimestampSnapshot(counts) ? TRUE : FALSE;
   }
 
 }

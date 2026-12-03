@@ -17,6 +17,7 @@ namespace dxvk {
     this->forceLegacyDiscard     = config.getOption<bool>   ("ddraw.forceLegacyDiscard",     false);
     this->cpuProcessVertices     = config.getOption<bool>   ("ddraw.cpuProcessVertices",      true);
     this->backBufferResize       = config.getOption<bool>   ("ddraw.backBufferResize",        true);
+    this->emulateFullscreen      = config.getOption<bool>   ("ddraw.emulateFullscreen",      false);
     this->forceLegacyPresent     = config.getOption<bool>   ("ddraw.forceLegacyPresent",     false);
     this->forceRTFlip            = config.getOption<bool>   ("ddraw.forceRTFlip",            false);
     this->forceDCForwarding      = config.getOption<bool>   ("ddraw.forceDCForwarding",      false);
