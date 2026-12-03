@@ -58,20 +58,6 @@ Outputs:
 - `build/src/ddraw/ddraw.dll`
 - `build/src/d3d9/d3d9.dll`
 
-## Reference binaries
-
-Book I reference iteration with working fullscreen and no button delays:
-
-- `ddraw.dll`: `976429a1d875bd437aa1b6899090085f92e1a6afb92dcebf6e8452ef254dacd1`
-- `d3d9.dll`: `f9ea12295b3fba90098c56279ea26b345b7d92b5970718b7971208196b00e4c5`
-
-Book II user-tested iteration with a responsive start screen, working focus loss and correct fullscreen minimize/restore at 1024×768:
-
-- `ddraw.dll`: `6d7c5978123e7c072c1c2ef8b57a0b38b5b8d4d9b028e6b30f3d05bc4e52f771`
-- `d3d9.dll`: `56eff94ec4234986a07a7bcd6b1d8fb527f7cbefa057b071ab87f7daf30597cc`
-
-Fresh builds can have different hashes because of compiler and linker settings. Test rebuilt binaries in a separate A/B gameplay run before replacing the reference DLLs.
-
 Diagnostic code remains in the source but is inactive unless its environment switches are explicitly enabled. Removing it is not a behavior-preserving cleanup and also requires a separate A/B gameplay test.
 
 ## Upstream documentation and license
