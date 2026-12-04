@@ -97,11 +97,11 @@ Do not enable diagnostic environment switches for normal play. In particular, no
 
 Select the DirectX renderer, 32-bit color depth, Full Screen and 60 Hz in the launch menu.
 
-**Book II: select DirectX 7, not DirectX 9.** The DirectX 9 renderer is not currently supported for Book II under CrossOver because its fullscreen output can stop updating during gameplay. The DirectX 7 path is the supported configuration for this release.
+**Books II and III: select DirectX 7, not DirectX 9.** The DirectX 9 renderer is not currently supported for these books under CrossOver; in Book II its fullscreen output can stop updating during gameplay. The DirectX 7 path is the supported configuration for this release.
 
 The tested fullscreen modes are 800×600 for Book I and 1024×768 for Book II. The fullscreen and presentation fixes use the requested mode and actual window/swapchain dimensions rather than relying on one fixed resolution.
 
-For Book III, select the desired fullscreen mode after confirming that the native DLL overrides above are present.
+For Book III, select DirectX 7 and the desired fullscreen mode after confirming that the native DLL overrides above are present.
 
 ## Rollback
 

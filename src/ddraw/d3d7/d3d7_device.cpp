@@ -97,6 +97,12 @@ namespace dxvk {
       m_commonD3DDevice->SetOrigin(nullptr);
   }
 
+  void D3D7Device::SynchronizeRendering() {
+    D3DDeviceLock lock = LockDevice();
+    if (likely(m_bridge != nullptr))
+      m_bridge->SynchronizeRendering();
+  }
+
   HRESULT STDMETHODCALLTYPE D3D7Device::QueryInterface(REFIID riid, void** ppvObject) {
     if (unlikely(ppvObject == nullptr))
       return E_POINTER;

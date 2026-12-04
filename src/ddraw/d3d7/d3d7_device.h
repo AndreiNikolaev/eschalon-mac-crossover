@@ -153,6 +153,8 @@ namespace dxvk {
       return m_multithread.AcquireLock();
     }
 
+    void SynchronizeRendering();
+
     DDraw7Surface* GetRenderTarget() const {
       return m_rt.ptr();
     }

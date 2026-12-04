@@ -89,6 +89,12 @@ namespace dxvk {
     return D3D_OK;
   }
 
+  void DxvkLegacyD3DDeviceBridge::SynchronizeRendering() {
+    auto lock = m_device->LockDevice();
+    m_device->Flush();
+    m_device->SynchronizeCsThread(DxvkCsThread::SynchronizeAll);
+  }
+
   bool DxvkLegacyD3DDeviceBridge::IsSupportedSurfaceFormat(D3DFORMAT Format) {
     auto mapping = m_device->LookupFormat(EnumerateFormat(Format));
     return mapping.IsValid();

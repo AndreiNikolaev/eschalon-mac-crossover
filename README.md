@@ -16,7 +16,7 @@ The [latest release](https://github.com/AndreiNikolaev/eschalon-mac-crossover/re
 - Default presentation uses the actual Vulkan swapchain extent when it differs from the window's logical size. Custom destination rectangles remain unchanged.
 - Minimized and occluded windows skip `Present`, preventing DXVK queue waits from hanging the start screen or game after focus loss.
 - Render-target description and surface-copy bounds fixes for D3D7.
-- Lost-surface handling that defers invalid readbacks and flushes queued rendering before rejecting a flip, preventing unbounded command-queue growth in Book I.
+- Lost-surface handling that defers invalid readbacks and completes queued rendering before rejecting a flip, preventing unbounded command-queue growth in Book I.
 - Buffer batching, read-only mapping retention, managed host-memory import and early implicit flush work.
 
 ## Input-delay and CPU-stall fixes
@@ -32,7 +32,7 @@ The useful regression checks are the start screen, New Game/Load Game buttons, f
 
 ## Working configuration
 
-Use the game's DirectX renderer in 32-bit mode, with Full Screen and 60 Hz selected. **For Book II, select DirectX 7, not DirectX 9.** The DirectX 9 renderer is not currently recommended for Book II under CrossOver because its fullscreen output can stop updating during gameplay.
+Use the game's DirectX renderer in 32-bit mode, with Full Screen and 60 Hz selected. **For Books II and III, select DirectX 7, not DirectX 9.** The DirectX 9 renderer is not currently recommended for these books under CrossOver; in Book II its fullscreen output can stop updating during gameplay.
 
 The tested resolutions are 800×600 for Book I and 1024×768 for Book II; the fullscreen restoration and presentation fixes are not limited to those dimensions.
 

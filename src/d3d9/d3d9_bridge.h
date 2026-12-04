@@ -96,6 +96,11 @@ IDxvkLegacyD3DDeviceBridge : public IUnknown {
    * \param [in] alternatePixelCenter bool value to be used
    */
   virtual HRESULT SetAlternatePixelCenter(bool alternatePixelCenter) = 0;
+
+/**
+ * \brief Dispatches and completes queued work without presenting a hidden window
+ */
+virtual void SynchronizeRendering() = 0;
 };
 
 /**
@@ -164,6 +169,8 @@ namespace dxvk {
     HRESULT SetLegacyLightsState(bool legacyLightsState);
 
     HRESULT SetAlternatePixelCenter(bool alternatePixelCenter);
+
+    void SynchronizeRendering();
 
   private:
 

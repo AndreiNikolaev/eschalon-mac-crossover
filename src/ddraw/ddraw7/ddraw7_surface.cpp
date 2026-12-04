@@ -1,4 +1,5 @@
 #include "ddraw7_surface.h"
+#include "../d3d7/d3d7_device.h"
 
 #include <atomic>
 #include <chrono>
@@ -561,8 +562,13 @@ namespace dxvk {
       // flushing lets the CS queue and its barrier sets grow without bound.
       HRESULT hr = m_proxy->IsLost();
       if (unlikely(FAILED(hr))) {
-        if (hr == DDERR_SURFACELOST)
-          DDraw7Present(d3d9Device);
+        if (hr == DDERR_SURFACELOST) {
+          D3D7Device* device7 = m_commonSurf->GetCommonD3DDevice()->GetD3D7Device();
+          if (device7 != nullptr)
+            device7->SynchronizeRendering();
+          else
+            DDraw7Present(d3d9Device);
+        }
 
         return hr;
       }
