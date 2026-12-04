@@ -555,10 +555,17 @@ namespace dxvk {
     // Overlays can have odd video formats which DXVK doesn't support for RT
     // use, so let DDraw present in case the flipped surface is an overlay
     if (likely(d3d9Device != nullptr && !m_commonSurf->IsOverlay())) {
-      // Lost surfaces are not flippable
+      // Lost surfaces are not flippable, but rendering commands submitted
+      // before the loss still have to be dispatched. In particular, Eschalon
+      // keeps drawing while its flip requests fail, so returning here without
+      // flushing lets the CS queue and its barrier sets grow without bound.
       HRESULT hr = m_proxy->IsLost();
-      if (unlikely(FAILED(hr)))
+      if (unlikely(FAILED(hr))) {
+        if (hr == DDERR_SURFACELOST)
+          DDraw7Present(d3d9Device);
+
         return hr;
+      }
 
       if (unlikely(!(m_commonSurf->IsFrontBuffer() || m_commonSurf->IsBackBufferOrFlippable())))
         return DDERR_NOTFLIPPABLE;
@@ -1262,6 +1269,17 @@ namespace dxvk {
       if (caller < 6)
         AddDDrawDownloadCaller(caller);
       DDrawEventTimer timer(0);
+
+      const HRESULT lostHr = GetShadowOrProxied()->IsLost();
+      if (unlikely(lostHr == DDERR_SURFACELOST)) {
+        static bool s_lostSurfaceInfoShown;
+        if (!std::exchange(s_lostSurfaceInfoShown, true))
+          Logger::warn(str::format("DDraw7Surface::DownloadSurfaceData: Deferring readback from a lost surface caller=", caller,
+            " hr=", uint32_t(lostHr), " surface=", uint64_t(reinterpret_cast<uintptr_t>(this))));
+        TraceDDrawAction("download_end", caller, actionStart);
+        return;
+      }
+
       //Logger::debug(str::format("DDraw7Surface::DownloadSurfaceData: Downloading nr. [[7-", std::hex, this, "]]"));
       BlitToDDrawSurface<IDirectDrawSurface7, DDSURFACEDESC2>(GetShadowOrProxied(), m_commonSurf->GetD3D9Surface(),
                                                               m_commonSurf->IsDXTFormat());
